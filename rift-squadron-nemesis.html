@@ -1,0 +1,3558 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rift Squadron • Nemesis</title>
+<style>
+*{margin:0;box-sizing:border-box}
+html,body{
+  width:100%;height:100%;background:#02030b;
+  display:grid;place-items:center;overflow:hidden;
+  user-select:none;-webkit-user-select:none;
+  font-family:'Segoe UI',system-ui,Arial,sans-serif;
+}
+#wrap{
+  position:relative;
+  width:min(100vw,177.7778vh);
+  aspect-ratio:16/9;
+  box-shadow:0 0 90px rgba(80,252,255,.18),0 0 210px rgba(188,101,255,.16);
+  border-radius:4px;
+  overflow:hidden;
+  background:#040511;
+}
+canvas{
+  width:100%;height:100%;display:block;cursor:pointer;
+}
+</style>
+<div id="wrap">
+  <canvas width="1600" height="900" aria-label="Rift Squadron Nemesis. On the hangar, press H or click Pilot Briefing for instructions. Choose a ship with 1, 2, or 3. Enter to launch. Move with A/D or Arrows. Space to fire. Shift to Dash-Reflect. Q or F for Gravity Well. E or W or Up for Overdrive. P to pause. M to mute."></canvas>
+</div>
+<script>
+'use strict';
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d');
+let c = ctx;
+const {sin, cos, PI, abs, min, max, random, floor, ceil, round, sqrt, exp, atan2, hypot} = Math;
+
+const CYAN = '#50fcff', PINK = '#ff3869', GOLD = '#ffbd55', VIOLET = '#bc65ff', GREEN = '#4dff9b', WHITE = '#ffffff', CORAL = '#ff6b4a', LEECH = '#e85cff';
+const ENEMY_COLOR = [PINK, VIOLET, GOLD, GREEN, WHITE, LEECH];
+const ENEMY_SCORE = [140, 240, 420, 340, 380, 460];
+function enemyColor(t){ return ENEMY_COLOR[t] || PINK; }
+function enemyScore(t){ return ENEMY_SCORE[t] || 140; }
+function odMaxDuration(){ return 4.15 + ((typeof mods !== 'undefined' && mods && mods.odDurationBonus) || 0); }
+function wellMaxCd(){ return 12.2 * ((typeof mods !== 'undefined' && mods && mods.wellCdMult) || 1); }
+function rollHp(type){
+  const bases = [2, 4, 6, 4, 3, 5];
+  const loop = floor(max(0, wave - 1) / 3);
+  const base = bases[type] + loop;
+  return max(bases[type], round(base * (1 + max(0, wave - 1) * 0.13)));
+}
+function offerMod(w){
+  if(w % 3 === 0) return true;
+  if(w % 4 === 0 && ((w - 1) % 3) !== 0) return true;
+  return false;
+}
+function heatTier(){
+  if(riftHeat >= 90) return {name: 'NEMESIS', col: PINK};
+  if(riftHeat >= 70) return {name: 'BLAZING', col: CORAL};
+  if(riftHeat >= 45) return {name: 'HOT', col: GOLD};
+  if(riftHeat >= 22) return {name: 'WARM', col: '#ffd27a'};
+  return {name: 'COLD', col: '#7f93b8'};
+}
+function addHeat(n){
+  riftHeat = min(100, riftHeat + n);
+  if(riftHeat > peakHeat) peakHeat = riftHeat;
+}
+
+// ===================== DRAWING HELPERS =====================
+function path(points){
+  c.beginPath();
+  for(let i = 0; i < points.length; i++){
+    if(i === 0) c.moveTo(points[i][0], points[i][1]);
+    else c.lineTo(points[i][0], points[i][1]);
+  }
+}
+function poly(points, color){
+  path(points); c.closePath(); c.fillStyle = color; c.fill();
+}
+function line(points, color, w = 1){
+  path(points); c.strokeStyle = color; c.lineWidth = w; c.lineCap = 'round'; c.lineJoin = 'round'; c.stroke();
+}
+function rect(x, y, w, h, color){
+  c.fillStyle = color; c.fillRect(x, y, w, h);
+}
+function strokeRect(x, y, w, h, color, lw = 2){
+  c.strokeStyle = color; c.lineWidth = lw; c.strokeRect(x, y, w, h);
+}
+function gradient(y, h, ...colors){
+  const g = c.createLinearGradient(0, y, 0, y + h);
+  colors.forEach((s, i) => g.addColorStop(i / (colors.length - 1), s));
+  return g;
+}
+function glow(x, y, r, color, a = 1){
+  if(r <= 0 || a <= 0.005 || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  const g = c.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color);
+  g.addColorStop(1, color + '00');
+  c.save();
+  c.globalCompositeOperation = 'lighter';
+  c.globalAlpha *= min(1, a);
+  c.fillStyle = g;
+  c.fillRect(x - r, y - r, r * 2, r * 2);
+  c.restore();
+}
+function label(s, x, y, size, col = WHITE, align = 'center', spacing = 2, weight = '900'){
+  c.fillStyle = col;
+  c.textAlign = align;
+  c.font = weight + ' ' + size + 'px "Segoe UI",Arial,sans-serif';
+  if('letterSpacing' in c) c.letterSpacing = spacing + 'px';
+  c.fillText(s, x, y);
+}
+
+// ===================== 3D PROJECTION & CAMERA =====================
+let camX = 0, camRoll = 0, camZoom = 1;
+const scale = z => 1100 / max(4, 26 + z);
+function project(x, y, z){
+  const k = scale(z);
+  return [800 + (x - camX) * k, 105 + (15.6 - y) * k];
+}
+function projectStatic(x, y, z, cxOffset = 0){
+  const k = scale(z);
+  return [900 + cxOffset + x * k, 105 + (15.6 - y) * k];
+}
+function face(points, color){ poly(points.map(p => project(...p)), color); }
+function beam(a, b, color, w){ line([project(...a), project(...b)], color, w); }
+function rail(x){ return x * x * 0.009; }
+
+// ===================== PLAYABLE SHIPS & UPGRADES =====================
+const SHIPS = [
+  {
+    id: 'vanguard',
+    name: 'VANGUARD MK-IV',
+    role: 'BALANCED ASSAULT',
+    col: CYAN,
+    accent: '#9cfaff',
+    desc: 'Twin pulse cannons • Balanced dash & overdrive',
+    speed: 16.2,
+    fireRate: 0.23,
+    dashCd: 1.42,
+    parryRadius: 2.15,
+    lives: 3,
+    stats: [7, 7, 7]
+  },
+  {
+    id: 'phantom',
+    name: 'PHANTOM VORTEX',
+    role: 'REFLECT SPECIALIST',
+    col: GREEN,
+    accent: VIOLET,
+    desc: 'Fast dash • Wide parry aura • Homing Overdrive',
+    speed: 19.0,
+    fireRate: 0.205,
+    dashCd: 1.08,
+    parryRadius: 2.62,
+    lives: 3,
+    stats: [9, 9, 5]
+  },
+  {
+    id: 'titan',
+    name: 'TITAN RAIL-CRUISER',
+    role: 'HEAVY FIREPOWER',
+    col: GOLD,
+    accent: PINK,
+    desc: '4 Hull Lives • Heavy twin bolts • Piercing Overdrive',
+    speed: 13.6,
+    fireRate: 0.27,
+    dashCd: 1.58,
+    parryRadius: 2.05,
+    lives: 4,
+    stats: [5, 6, 9]
+  }
+];
+let selectedShipIdx = 0;
+
+const MOD_POOL = [
+  {id: 'chrono', name: 'CHRONO THRUSTERS', col: GREEN, desc: '-16% Dash Cooldown & +12% Parry Radius'},
+  {id: 'overclock', name: 'PLASMA OVERCLOCK', col: CYAN, desc: '+12% Fire Rate & +10% Bolt Damage'},
+  {id: 'aegis', name: 'AEGIS CAPACITOR', col: '#58c9ff', desc: 'Full Shield Repair & +2 Max Shield HP'},
+  {id: 'singularity', name: 'EVENT HORIZON CORE', col: VIOLET, desc: '-20% Gravity Well CD & +18% Blast Radius'},
+  {id: 'drone', name: 'WINGMAN PROTOCOL', col: PINK, desc: '+1 Drone (Max 3) and Restore 1 Hull'},
+  {id: 'magnet', name: 'QUANTUM HARVEST', col: GOLD, desc: 'Magnetize Power-Ups & +18% Overdrive Gain'},
+  {id: 'surge', name: 'SOLAR OVERDRIVE', col: CORAL, desc: 'Overdrive +1.35s Duration & Instant +28% Charge'}
+];
+
+const STYLE_RANKS = [
+  {min: 0,   grade: 'D',   title: 'DRIFT',       col: '#7b8db3', mult: 1.0},
+  {min: 18,  grade: 'C',   title: 'CRUISE',      col: '#58b8ff', mult: 1.15},
+  {min: 40,  grade: 'B',   title: 'BLITZ',       col: CYAN,      mult: 1.35},
+  {min: 70,  grade: 'A',   title: 'APEX',        col: GREEN,     mult: 1.6},
+  {min: 105, grade: 'S',   title: 'SUPERNOVA',   col: GOLD,      mult: 2.0},
+  {min: 150, grade: 'SS',  title: 'STELLAR',     col: PINK,      mult: 2.5},
+  {min: 205, grade: 'SSS', title: 'SINGULARITY', col: VIOLET,    mult: 3.2}
+];
+
+// ===================== 4 SECTOR THEMES & BACKDROP =====================
+const SECTORS = [
+  {
+    name: 'NEON CANYON',
+    sky: ['#070b26', '#372166', '#ce4375', '#ff9b67'],
+    sunGlow: '#ff5129',
+    ridges: ['#ac4672', '#632e65', '#321f50'],
+    basin: ['#612858', '#211738', '#0a1128', '#060b1c'],
+    spireFar: ['#a34270', '#703266'],
+    spireMid: ['#582356', '#341d50'],
+    spireNear: ['#28194a', '#100f2c'],
+    spireRim: '#ff718f77',
+    vein: '#ff517e',
+    veinGlow: '#ff1646',
+    gridCol: '#7884cd',
+    runwayCol: '#ff5389',
+    accent: CYAN,
+    storm: false
+  },
+  {
+    name: 'ION STORM',
+    sky: ['#05061e', '#201256', '#7b25a3', '#ff4fa3'],
+    sunGlow: '#d929ff',
+    ridges: ['#7c359c', '#452072', '#1e1248'],
+    basin: ['#421a66', '#17103a', '#070c26', '#040717'],
+    spireFar: ['#7d3699', '#532578'],
+    spireMid: ['#3f1d69', '#25154a'],
+    spireNear: ['#1a1140', '#0c0b26'],
+    spireRim: '#c57aff88',
+    vein: '#50fcff',
+    veinGlow: '#00c8ff',
+    gridCol: '#8a68e0',
+    runwayCol: '#bc65ff',
+    accent: VIOLET,
+    storm: true
+  },
+  {
+    name: 'SOLAR BREACH',
+    sky: ['#12040d', '#4c1125', '#b82532', '#ff8e38'],
+    sunGlow: '#ff3614',
+    ridges: ['#9c2a3a', '#591829', '#2a0d1c'],
+    basin: ['#591727', '#260d1c', '#120714', '#08040c'],
+    spireFar: ['#992c3e', '#691e2f'],
+    spireMid: ['#54192a', '#331120'],
+    spireNear: ['#290f1d', '#140812'],
+    spireRim: '#ff8a5c88',
+    vein: '#ffbd55',
+    veinGlow: '#ff4800',
+    gridCol: '#d45a68',
+    runwayCol: '#ffbd55',
+    accent: GOLD,
+    storm: false
+  },
+  {
+    name: 'EVENT HORIZON',
+    sky: ['#02030e', '#091536', '#1c154f', '#6b1d7a'],
+    sunGlow: '#4dff9b',
+    ridges: ['#2d3f75', '#1b2054', '#0e1033'],
+    basin: ['#1c164a', '#0c0c2e', '#05081c', '#03040f'],
+    spireFar: ['#2b467a', '#1d2d59'],
+    spireMid: ['#1a2452', '#101438'],
+    spireNear: ['#0f1230', '#07081c'],
+    spireRim: '#50fcff77',
+    vein: '#4dff9b',
+    veinGlow: '#00e5a8',
+    gridCol: '#48a8d4',
+    runwayCol: '#50fcff',
+    accent: GREEN,
+    storm: true
+  }
+];
+
+const valley = document.createElement('canvas');
+valley.width = 1800; valley.height = 900;
+let currentThemeIdx = -1;
+
+const stars = [];
+{
+  let s = 413;
+  const r = () => (s = s * 16807 % 2147483647) / 2147483647;
+  for(let i = 0; i < 180; i++){
+    stars.push({x: r() * 1760 - 80, y: r() * 255, size: 0.8 + r() ** 3 * 2.5, phase: r() * PI * 2, speed: 1.5 + r() * 4.2});
+  }
+}
+const shootingStars = [];
+const lightningBolts = [];
+const embers = [];
+for(let i = 0; i < 40; i++){
+  embers.push({
+    x: (random() > 0.5 ? 1 : -1) * (15 + random() * 8),
+    y: -1 + random() * 10,
+    z: random() * 65,
+    vy: 0.5 + random() * 1.4,
+    phase: random() * PI * 2
+  });
+}
+
+function buildLandscape(themeIdx){
+  if(themeIdx === currentThemeIdx) return;
+  currentThemeIdx = themeIdx;
+  const T = SECTORS[themeIdx % SECTORS.length];
+  c = valley.getContext('2d');
+  c.clearRect(0, 0, 1800, 900);
+  let seed = 79 + themeIdx * 17;
+  const rand = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+
+  // Sky gradient
+  rect(0, 0, 1800, 325, gradient(0, 305, ...T.sky));
+  for(let i = 0; i < 680; i++){
+    let x = 1800 * rand(), y = 250 * rand(), r = rand() ** 5 * 2 + 0.4;
+    rect(x, y, r, r, '#fffaff85');
+    if(r > 2.2) glow(x, y, 9, '#89ceff', 0.6);
+  }
+  glow(900, 195, 360, T.sunGlow, 0.52);
+
+  // Atmospheric cloud streaks
+  for(let i = 0; i < 56; i++){
+    rect(1800 * rand(), 140 + rand() * 118, rand() * 210, rand() * 2 + 0.6, '#ffc2a524');
+  }
+
+  // Mountain ridges
+  for(let j = 0; j < 3; j++){
+    let ridge = [[0, 325]];
+    for(let x = 0; x <= 1850; x += 25){
+      ridge.push([x, 250 + j * 17 + rand() * 16 - (0.25 + abs(x - 900) / 480) * rand() * 62]);
+    }
+    poly([...ridge, [1850, 325]], T.ridges[j]);
+  }
+
+  // Basin floor (grid & runway rendered live in 3D for true parallax)
+  rect(0, 296, 1800, 604, gradient(296, 605, ...T.basin));
+
+  for(let side of [-1, 1]){
+    for(let z = 112; z >= -6; z -= 1.4){
+      let x = side * (17 + rand() * 3 + z * 0.034), k = scale(z), w = 2 + rand() * 4;
+      let h = 5 + rand() * 12 + sin(z * 0.32) * 3;
+      const p = (dx, y, dz = 0) => projectStatic(x + side * dx, y, z + dz);
+      let a = p(0, -2), b = p(w * 0.34, -2, -2), d = p(w, -2, -2);
+      let u = p(0.9, h, 1), v = p(w * 0.42, h + 0.7, -1), t = p(w, h + 2, -1);
+      poly([a, u, v, b], z > 65 ? T.spireFar[0] : z > 30 ? T.spireMid[0] : T.spireNear[0]);
+      poly([b, v, t, d], z > 65 ? T.spireFar[1] : z > 30 ? T.spireMid[1] : T.spireNear[1]);
+      poly([v, p(w * 0.59, h - 2, -2), b], '#140f2d66');
+      line([a, u, v, t], T.spireRim, 1.6);
+      if(rand() > 0.52){
+        let r = p(0.45, h * 0.46);
+        line([r, p(0.58, h * 0.59)], T.vein, k * 0.085);
+        glow(...r, k * 0.85, T.veinGlow, 0.45);
+      }
+    }
+  }
+
+  rect(0, 0, 1800, 115, gradient(0, 115, '#04071bef', '#04071b00'));
+  rect(0, 812, 1800, 88, gradient(812, 88, '#04071b00', '#04071bfa'));
+  c = ctx;
+}
+buildLandscape(0);
+
+// ===================== 6-VOICE PROCEDURAL SYNTHWAVE ENGINE =====================
+let audio = null, masterGain = null, musicGain = null, sfxGain = null, noiseBuf = null;
+let muted = false;
+let musicStep = 0, nextStepTime = 0, beatPulse = 0;
+
+function initAudio(){
+  if(audio){
+    if(audio.state === 'suspended') audio.resume();
+    return;
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if(!AC) return;
+  audio = new AC();
+  const comp = audio.createDynamicsCompressor();
+  comp.threshold.value = -14; comp.knee.value = 18; comp.ratio.value = 4;
+
+  masterGain = audio.createGain();
+  masterGain.gain.value = muted ? 0 : 0.8;
+  musicGain = audio.createGain();
+  musicGain.gain.value = 0.38;
+  sfxGain = audio.createGain();
+  sfxGain.gain.value = 0.74;
+
+  musicGain.connect(comp);
+  sfxGain.connect(comp);
+  comp.connect(masterGain);
+  masterGain.connect(audio.destination);
+
+  const len = audio.sampleRate * 1.2;
+  noiseBuf = audio.createBuffer(1, len, audio.sampleRate);
+  const data = noiseBuf.getChannelData(0);
+  for(let i = 0; i < len; i++) data[i] = random() * 2 - 1;
+  nextStepTime = audio.currentTime + 0.05;
+}
+
+function toggleMute(){
+  muted = !muted;
+  if(masterGain && audio){
+    masterGain.gain.setTargetAtTime(muted ? 0 : 0.8, audio.currentTime, 0.03);
+  }
+}
+
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+
+const BASS_NORMAL = [
+  33,33,45,33, 33,33,45,33, 33,33,45,33, 33,45,36,40,
+  29,29,41,29, 29,29,41,29, 29,29,41,29, 29,41,33,36,
+  36,36,48,36, 36,36,48,36, 36,36,48,36, 36,48,40,43,
+  31,31,43,31, 31,31,43,31, 31,31,43,31, 31,33,35,38
+];
+const BASS_BOSS = [
+  38,38,50,38, 38,41,38,50, 38,38,50,38, 41,38,36,38,
+  34,34,46,34, 34,38,34,46, 34,34,46,34, 38,34,33,34,
+  36,36,48,36, 36,40,36,48, 36,36,48,36, 40,36,34,36,
+  33,33,45,33, 33,36,33,45, 33,36,38,40, 41,40,38,36
+];
+const ARP_NORMAL = [57,60,64,69, 64,60,57,64, 53,57,60,65, 60,57,53,60, 60,64,67,72, 67,64,60,67, 55,59,62,67, 62,59,55,62];
+const ARP_BOSS   = [62,65,69,74, 69,65,62,69, 58,62,65,70, 65,62,58,65, 60,64,67,72, 67,64,60,67, 57,61,64,69, 73,69,64,61];
+const PAD_NORMAL = [[57,60,64], [53,57,60], [60,64,67], [55,59,62]];
+const PAD_BOSS   = [[50,53,57], [46,50,53], [48,52,55], [45,49,52]];
+const LEAD_HERO  = [76,0,72,76, 79,0,76,72, 74,0,72,69, 72,0,0,0, 76,0,79,81, 84,0,79,76, 74,76,74,72, 71,0,0,0];
+
+function scheduleMusicStep(step, t){
+  if(!audio || muted) return;
+  const isBoss = !!boss;
+  const isOD = overdriveTimer > 0;
+  const active = mode === 'play';
+  const rankIdx = getStyleRankIndex();
+  const bassNotes = isBoss ? BASS_BOSS : BASS_NORMAL;
+  const arpNotes = isBoss ? ARP_BOSS : ARP_NORMAL;
+  const pads = isBoss ? PAD_BOSS : PAD_NORMAL;
+
+  // 1. Warm Analog Pad Chords on every bar (step 0, 16, 32, 48)
+  if(step % 16 === 0){
+    const chord = pads[floor(step / 16) % 4];
+    for(const note of chord){
+      const o = audio.createOscillator(), flt = audio.createBiquadFilter(), g = audio.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(mtof(note), t);
+      o.detune.setValueAtTime((random() - 0.5) * 14, t);
+      flt.type = 'lowpass';
+      flt.frequency.setValueAtTime(active ? (isOD ? 1400 : 780) : 420, t);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(active ? 0.042 : 0.025, t + 0.18);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 1.85);
+      o.connect(flt).connect(g).connect(musicGain);
+      o.start(t); o.stop(t + 1.9);
+    }
+  }
+
+  // 2. Kick on 0, 4, 8, 12
+  if(step % 4 === 0){
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(isBoss ? 158 : 140, t);
+    o.frequency.exponentialRampToValueAtTime(36, t + 0.14);
+    g.gain.setValueAtTime(active ? 0.54 : 0.24, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.17);
+    o.connect(g).connect(musicGain);
+    o.start(t); o.stop(t + 0.18);
+  }
+
+  // 3. Gated Snare on 4, 12
+  if(active && (step % 16 === 4 || step % 16 === 12) && noiseBuf){
+    const src = audio.createBufferSource(); src.buffer = noiseBuf;
+    const flt = audio.createBiquadFilter(); flt.type = 'bandpass'; flt.frequency.value = 1450; flt.Q.value = 0.7;
+    const g = audio.createGain();
+    g.gain.setValueAtTime(0.28, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    src.connect(flt).connect(g).connect(musicGain);
+    src.start(t); src.stop(t + 0.17);
+
+    const body = audio.createOscillator(), bg = audio.createGain();
+    body.type = 'triangle';
+    body.frequency.setValueAtTime(205, t); body.frequency.exponentialRampToValueAtTime(95, t + 0.08);
+    bg.gain.setValueAtTime(0.22, t); bg.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    body.connect(bg).connect(musicGain);
+    body.start(t); body.stop(t + 0.1);
+  }
+
+  // 4. Crisp Hi-Hat
+  if(active && (step % 2 === 1 || isBoss || isOD) && noiseBuf){
+    const src = audio.createBufferSource(); src.buffer = noiseBuf;
+    const flt = audio.createBiquadFilter(); flt.type = 'highpass'; flt.frequency.value = 7400;
+    const g = audio.createGain();
+    const vol = step % 4 === 2 ? 0.1 : 0.045;
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.045);
+    src.connect(flt).connect(g).connect(musicGain);
+    src.start(t); src.stop(t + 0.05);
+  }
+
+  // 5. Driving 16th-note Sawtooth Synth Bass
+  const bNote = bassNotes[step % 64];
+  {
+    const o = audio.createOscillator(), flt = audio.createBiquadFilter(), g = audio.createGain();
+    o.type = 'sawtooth';
+    o.frequency.setValueAtTime(mtof(bNote), t);
+    flt.type = 'lowpass';
+    const cutoff = active ? (isOD ? 1650 : isBoss ? 1280 : 620 + min(700, combo * 80)) : 360;
+    flt.frequency.setValueAtTime(cutoff, t);
+    flt.frequency.exponentialRampToValueAtTime(160, t + 0.11);
+    flt.Q.value = 3.5;
+    g.gain.setValueAtTime(active ? 0.21 : 0.09, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.115);
+    o.connect(flt).connect(g).connect(musicGain);
+    o.start(t); o.stop(t + 0.12);
+  }
+
+  // 6. Sparkling Arp & Heroic Lead Melody at High Style Rank / Overdrive / Boss
+  if(active && (combo >= 2 || isBoss || isOD) && step % 2 === 0){
+    const aNote = arpNotes[floor(step / 2) % 32] + (isOD ? 12 : 0);
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = isOD ? 'sawtooth' : 'triangle';
+    o.frequency.setValueAtTime(mtof(aNote), t);
+    const flt = audio.createBiquadFilter(); flt.type = 'lowpass'; flt.frequency.value = isOD ? 3200 : 1950;
+    g.gain.setValueAtTime(isOD ? 0.09 : 0.06, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.19);
+    o.connect(flt).connect(g).connect(musicGain);
+    o.start(t); o.stop(t + 0.2);
+  }
+  if(active && (rankIdx >= 3 || isOD || isBoss) && step % 2 === 0){
+    const lNote = LEAD_HERO[floor(step / 2) % 32];
+    if(lNote > 0){
+      const o = audio.createOscillator(), flt = audio.createBiquadFilter(), g = audio.createGain();
+      o.type = 'square';
+      o.frequency.setValueAtTime(mtof(lNote + (isBoss ? -5 : 0)), t);
+      flt.type = 'lowpass'; flt.frequency.value = 2400;
+      g.gain.setValueAtTime(0.055, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.26);
+      o.connect(flt).connect(g).connect(musicGain);
+      o.start(t); o.stop(t + 0.27);
+    }
+  }
+}
+
+function updateMusic(){
+  if(!audio || audio.state !== 'running') return;
+  const bpm = boss ? (boss.kind === 'sovereign' ? 136 : 132) : overdriveTimer > 0 ? 138 : 124;
+  const stepDur = 60 / bpm / 4;
+  while(nextStepTime < audio.currentTime + 0.1){
+    scheduleMusicStep(musicStep, nextStepTime);
+    if(musicStep % 4 === 0) beatPulse = 1;
+    nextStepTime += stepDur;
+    musicStep = (musicStep + 1) % 64;
+  }
+}
+
+// Layered SFX
+function sfxTone(f0, f1, dur, vol = 0.08, type = 'triangle', delay = 0){
+  if(!audio || muted) return;
+  const t = audio.currentTime + delay;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(max(20, f0), t);
+  o.frequency.exponentialRampToValueAtTime(max(20, f1), t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(sfxGain);
+  o.start(t); o.stop(t + dur + 0.01);
+}
+
+function sfxNoise(dur, vol, freq, q = 1, type = 'bandpass', delay = 0){
+  if(!audio || muted || !noiseBuf) return;
+  const t = audio.currentTime + delay;
+  const src = audio.createBufferSource(); src.buffer = noiseBuf;
+  const flt = audio.createBiquadFilter(); flt.type = type; flt.frequency.setValueAtTime(freq, t); flt.Q.value = q;
+  flt.frequency.exponentialRampToValueAtTime(max(80, freq * 0.25), t + dur);
+  const g = audio.createGain();
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  src.connect(flt).connect(g).connect(sfxGain);
+  src.start(t); src.stop(t + dur + 0.01);
+}
+
+function sfxLaser(kind = 'std'){
+  if(kind === 'rail'){
+    sfxTone(1480, 140, 0.26, 0.12, 'sawtooth');
+    sfxTone(420, 70, 0.28, 0.14, 'triangle');
+    sfxNoise(0.14, 0.09, 2800, 1.5);
+  } else if(kind === 'od'){
+    sfxTone(1120, 220, 0.12, 0.08, 'sawtooth');
+    sfxTone(640, 160, 0.13, 0.08, 'triangle');
+  } else if(kind === 'heavy'){
+    sfxTone(540, 90, 0.17, 0.1, 'sawtooth');
+    sfxTone(270, 60, 0.16, 0.08, 'triangle');
+  } else if(kind === 'spread'){
+    sfxTone(940, 180, 0.16, 0.09, 'triangle');
+    sfxTone(680, 120, 0.15, 0.06, 'sawtooth');
+  } else {
+    sfxTone(880, 130, 0.14, 0.085, 'triangle');
+    sfxTone(440, 95, 0.11, 0.04, 'square');
+  }
+}
+
+function sfxExplosion(size = 1){
+  sfxNoise(0.28 * size, min(0.32, 0.16 * size), 720 / sqrt(size), 0.7, 'lowpass');
+  sfxTone(135, 22, 0.32 * size, min(0.28, 0.15 * size), 'sawtooth');
+  sfxTone(90, 18, 0.36 * size, min(0.24, 0.14 * size), 'sine');
+}
+
+function sfxDash(){
+  sfxNoise(0.22, 0.16, 2200, 1.8, 'bandpass');
+  sfxTone(260, 820, 0.16, 0.09, 'triangle');
+}
+
+function sfxSingularityLaunch(){
+  sfxTone(320, 75, 0.55, 0.18, 'sine');
+  sfxTone(640, 190, 0.45, 0.1, 'triangle');
+  sfxNoise(0.35, 0.12, 900, 2.2, 'bandpass');
+}
+
+function sfxSingularityCollapse(){
+  sfxTone(65, 280, 0.2, 0.16, 'sawtooth');
+  sfxTone(180, 24, 0.65, 0.25, 'sine', 0.14);
+  sfxNoise(0.45, 0.24, 1200, 0.8, 'lowpass', 0.14);
+}
+
+function sfxPowerup(){
+  [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => sfxTone(f, f * 1.02, 0.16, 0.09, 'triangle', i * 0.055));
+}
+
+function sfxOverdrive(){
+  sfxTone(110, 32, 0.85, 0.26, 'sawtooth');
+  sfxNoise(0.55, 0.22, 1600, 0.9, 'bandpass');
+  [220, 330, 440, 660, 880].forEach((f, i) => sfxTone(f, f * 1.5, 0.55, 0.075, 'triangle', i * 0.04));
+}
+
+function sfxGraze(){
+  sfxTone(1650, 2200, 0.055, 0.055, 'sine');
+}
+
+function sfxBossWarn(){
+  for(let i = 0; i < 3; i++){
+    sfxTone(440, 290, 0.24, 0.12, 'sawtooth', i * 0.32);
+    sfxTone(220, 145, 0.24, 0.1, 'square', i * 0.32);
+  }
+}
+
+// ===================== GAME STATE =====================
+const keys = new Set();
+let highScore = 0;
+try { highScore = Number(localStorage.getItem('rift_squadron_nemesis_hi') || 0); } catch {}
+
+let player, enemies, shots, shields, bits, shards, rings, popups, powerups, ghosts, drones, ufo, boss;
+let wells, meteors, wingTrails;
+let score, lives, mode, time, fire, nextShot, dir, offset, advance;
+let shake, flash, flashColor, chroma, hitstop, eclipseSurge;
+let wave, combo, comboTimer, maxCombo, overdrive, overdriveTimer;
+let stylePoints, peakStyleIdx;
+let weapon, weaponTimer;
+let bannerText, bannerSub, bannerTimer, bannerCol;
+let diveTimer, ufoTimer, meteorTimer, waveClearTimer;
+let lastTapDir = 0, lastTapTime = 0;
+let kills = 0, grazes = 0, parries = 0, dashParryCount = 0;
+let riftHeat = 0, peakHeat = 0, shear = null, shearTimer = 16, breachWarn = 0, weaponMax = 7;
+let modChoices = [], modsTaken = [];
+let briefPage = 0, briefReturn = 'ready';
+let mods = {};
+let gpPrev = {};
+let mouseX = -1, mouseY = -1;
+
+function getShip(){ return SHIPS[selectedShipIdx]; }
+function getStyleRankIndex(){
+  let idx = 0;
+  for(let i = 0; i < STYLE_RANKS.length; i++){
+    if(stylePoints >= STYLE_RANKS[i].min) idx = i;
+  }
+  return idx;
+}
+function addStyle(pts){
+  stylePoints = min(240, stylePoints + pts);
+  const idx = getStyleRankIndex();
+  if(idx > peakStyleIdx) peakStyleIdx = idx;
+}
+
+function triggerBanner(main, sub, col = CYAN, dur = 2.4){
+  bannerText = main; bannerSub = sub; bannerCol = col; bannerTimer = dur;
+}
+
+function modRank(name){
+  const hit = modsTaken.find(m => m.name === name);
+  return hit ? hit.n : 0;
+}
+function noteMod(name){
+  const hit = modsTaken.find(m => m.name === name);
+  if(hit) hit.n++;
+  else modsTaken.push({name, n: 1});
+}
+function openModDraft(){
+  // Each module can be installed at most twice — no infinite snowball.
+  const pool = MOD_POOL.filter(m => modRank(m.name) < 2);
+  if(pool.length === 0){
+    triggerBanner('MOD BAY SEALED', 'EVERY MODULE IS MAXED — HOLD THE LINE', GOLD, 1.6);
+    spawnWave(wave + 1);
+    return;
+  }
+  modChoices = [];
+  const bag = [...pool];
+  for(let i = 0; i < 3 && bag.length > 0; i++){
+    const pick = bag.splice(floor(random() * bag.length), 1)[0];
+    modChoices.push(pick);
+  }
+  mode = 'upgrade';
+  sfxPowerup();
+}
+
+function selectMod(idx){
+  if(mode !== 'upgrade' || !modChoices[idx]) return;
+  const m = modChoices[idx];
+  noteMod(m.name);
+  sfxOverdrive();
+  eclipseSurge = 1.0;
+
+  if(m.id === 'chrono'){
+    mods.dashCdMult *= 0.84;
+    mods.parryRadiusMult *= 1.12;
+  } else if(m.id === 'overclock'){
+    mods.fireRateMult *= 0.88;
+    mods.dmgMult *= 1.1;
+  } else if(m.id === 'aegis'){
+    mods.shieldMaxBonus += 2;
+    for(const s of shields){ s.maxHp += 2; s.hp = s.maxHp; s.hit = 0.25; }
+  } else if(m.id === 'singularity'){
+    mods.wellCdMult *= 0.8;
+    mods.wellRadiusMult *= 1.18;
+  } else if(m.id === 'drone'){
+    if(drones.length < 3){
+      const sides = [-1, 1, 0];
+      const used = drones.map(d => d.side);
+      const side = sides.find(s => !used.includes(s)) ?? 0;
+      drones.push({side, x: player.x + side * 2.1, z: rail(player.x), phase: random() * PI * 2, fire: 0.25});
+    }
+    if(lives < getShip().lives) lives++;
+    else overdrive = min(100, overdrive + 12);
+  } else if(m.id === 'magnet'){
+    mods.magnet = true;
+    mods.odGainMult *= 1.18;
+  } else if(m.id === 'surge'){
+    mods.odDurationBonus += 1.35;
+    overdrive = min(100, overdrive + 28);
+  }
+
+  mode = 'play';
+  modChoices = [];
+  spawnWave(wave + 1);
+}
+
+function nemesisPass(w){
+  for(const e of enemies){
+    e.hp = rollHp(e.type);
+    e.maxHp = e.hp;
+    e.shieldMax = e.type === 3 ? 3 + floor(max(0, w - 1) / 3) : 0;
+    e.shieldHp = e.shieldMax;
+    e.mend = 1.3 + random() * 1.2;
+    e.ascendant = false;
+  }
+  if(w >= 4){
+    const scouts = enemies.filter(e => e.type === 0);
+    const n = min(scouts.length, w >= 9 ? 4 : w >= 6 ? 3 : 2);
+    for(let i = 0; i < n; i++){
+      const e = scouts.splice(floor(random() * scouts.length), 1)[0];
+      e.type = 5;
+      e.hp = rollHp(5);
+      e.maxHp = e.hp;
+      e.shieldHp = 0;
+      e.shieldMax = 0;
+    }
+  }
+  const ratio = riftHeat >= 80 ? 0.34 : riftHeat >= 50 ? 0.2 : riftHeat >= 28 ? 0.1 : (w >= 8 ? 0.12 : 0);
+  let budget = floor(enemies.length * ratio);
+  const pool = enemies.filter(e => e.type !== 5 && e.type !== 3);
+  while(budget > 0 && pool.length){
+    const e = pool.splice(floor(random() * pool.length), 1)[0];
+    e.ascendant = true;
+    e.hp = ceil(e.hp * 1.5);
+    e.maxHp = e.hp;
+    budget--;
+  }
+}
+
+function spawnWave(w){
+  wave = w;
+  enemies = [];
+  shots = [];
+  wells = [];
+  meteors = [];
+  ufo = null;
+  boss = null;
+  offset = 0; advance = 0; dir = 1;
+  nextShot = 1.7;
+  diveTimer = w <= 1 ? 7.2 : 4.6;
+  ufoTimer = 12;
+  meteorTimer = w === 1 ? 14 : 7.5;
+  shear = null;
+  shearTimer = w <= 1 ? 28 : 8 + random() * 4;
+
+  const bossCycle = w % 3 === 0 ? floor(w / 3) : 0;
+  const isSovereign = bossCycle > 0 && (bossCycle % 2 === 0);
+  const themeIdx = isSovereign ? 3 : (w - 1) % SECTORS.length;
+  buildLandscape(themeIdx);
+  wingTrails = [[], []];
+
+  if(w % 3 === 0){
+    const tier = ceil(bossCycle / 2);
+
+    if(isSovereign){
+      // BOSS 2 — THE ECLIPSE SOVEREIGN (Celestial Orbital Dreadnought!)
+      const coreHp = round(156 + (tier - 1) * 58);
+      const petalHp = round(34 + (tier - 1) * 13);
+      boss = {
+        kind: 'sovereign',
+        name: 'THE ECLIPSE SOVEREIGN',
+        x: 0, z: 76, targetZ: 31, vx: 0, phase: 0,
+        hp: coreHp, maxHp: coreHp, hit: 0, exposed: 0, armorPing: 0,
+        wings: [
+          {side: -1, hp: petalHp, maxHp: petalHp, hit: 0, alive: true, orbitOff: 0},
+          {side: 1,  hp: petalHp, maxHp: petalHp, hit: 0, alive: true, orbitOff: PI},
+          {side: -2, hp: petalHp, maxHp: petalHp, hit: 0, alive: true, orbitOff: PI * 0.5},
+          {side: 2,  hp: petalHp, maxHp: petalHp, hit: 0, alive: true, orbitOff: PI * 1.5}
+        ],
+        state: 'enter', attackIdx: 0, fireCd: 1.1,
+        beamX: 0, beamCharge: 0, beamActive: 0,
+        spiralTimer: 0, spiralAngle: 0,
+        dying: 0, summoned: false
+      };
+      triggerBanner('ANOMALY // ECLIPSE SOVEREIGN', 'PETALS ARMOR THE CORE • FIND THE GAP IN THE CURTAIN', VIOLET, 3.2);
+    } else {
+      // BOSS 1 — THE RIFT LEVIATHAN
+      const coreHp = round(124 + (tier - 1) * 48);
+      const wingHp = round(38 + (tier - 1) * 14);
+      boss = {
+        kind: 'leviathan',
+        name: 'THE RIFT LEVIATHAN',
+        x: 0, z: 74, targetZ: 33, vx: 0, phase: 0,
+        hp: coreHp, maxHp: coreHp, hit: 0, exposed: 0, armorPing: 0,
+        wings: [
+          {side: -1, hp: wingHp, maxHp: wingHp, hit: 0, alive: true},
+          {side: 1,  hp: wingHp, maxHp: wingHp, hit: 0, alive: true}
+        ],
+        state: 'enter', attackIdx: 0, fireCd: 1.0,
+        beamX: 0, beamCharge: 0, beamActive: 0,
+        dying: 0, summoned: false
+      };
+      triggerBanner('WARNING // RIFT LEVIATHAN', 'WINGS ARMOR THE CORE • DODGE THE ION LANE', PINK, 3.0);
+    }
+    eclipseSurge = 1.0;
+    sfxBossWarn();
+  } else {
+    const loop = floor((w - 1) / 3);
+    const immediate = (mode === 'ready' && w === 1);
+    const nonBossIdx = w - 1 - floor((w - 1) / 3);
+    const formIdx = nonBossIdx % 3;
+
+    if(formIdx === 0){
+      // Sector 01 / V-Chevron Assault
+      const cols = 8, rows = 4, spacing = 3.0;
+      for(let row = 0; row < rows; row++){
+        for(let i = 0; i < cols; i++){
+          const home = (i - 3.5) * spacing;
+          const vCurve = abs(i - 3.5) * 1.15;
+          const tz = [16, 24, 34, 45][row] + vCurve;
+          let type = row === 3 ? 2 : row === 1 ? 1 : 0;
+          if(w >= 4 && row === 2 && (i === 1 || i === 6)) type = 4; // Prism Sniper
+          if(w >= 4 && row === 0 && (i === 2 || i === 5)) type = 3; // Aegis Weaver
+          const hp = [1, 2, 3, 3, 2][type] + (loop > 0 ? 1 : 0);
+          enemies.push({
+            home, x: home, z: immediate ? tz : tz + 22, targetZ: tz,
+            type, hp, maxHp: hp, shieldHp: type === 3 ? 3 : 0, hit: 0,
+            phase: i * 0.63 + row, sniperCharge: 0, sniperX: home,
+            diving: false, diveT: 0, diveStartX: 0, diveStartZ: 0, diveTargetX: 0, diveFired: false,
+            entering: !immediate
+          });
+        }
+      }
+    } else if(formIdx === 1){
+      // Sector 02 / Diamond Phalanx with Aegis Weavers & Prism Snipers
+      const cols = 9, rows = 4, spacing = 2.72;
+      for(let row = 0; row < rows; row++){
+        for(let i = 0; i < cols; i++){
+          const home = (i - 4) * spacing;
+          const diamond = (4 - abs(i - 4)) * 1.3;
+          const tz = [17, 25, 34, 44][row] + (row < 2 ? -diamond * 0.35 : diamond * 0.45);
+          let type = row === 3 ? 2 : row === 1 ? 1 : 0;
+          if(row === 0 && (i === 2 || i === 4 || i === 6)) type = 3; // Aegis Weaver
+          if(row === 3 && (i === 1 || i === 7)) type = 4; // Prism Sniper
+          const hp = [1, 2, 3, 3, 2][type] + (loop > 0 ? 1 : 0);
+          enemies.push({
+            home, x: home, z: tz + 22, targetZ: tz,
+            type, hp, maxHp: hp, shieldHp: type === 3 ? 3 : 0, hit: 0,
+            phase: i * 0.58 + row, sniperCharge: 0, sniperX: home,
+            diving: false, diveT: 0, diveStartX: 0, diveStartZ: 0, diveTargetX: 0, diveFired: false,
+            entering: true
+          });
+        }
+      }
+    } else {
+      // Sector 04 / Dual Flanking Wings
+      const cols = 10, rows = 4, spacing = 2.55;
+      for(let row = 0; row < rows; row++){
+        for(let i = 0; i < cols; i++){
+          if(i === 4 || i === 5) continue; // Center rift corridor!
+          const home = (i - 4.5) * spacing;
+          const tz = [16, 24, 33, 43][row] + abs(i - 4.5) * 0.6;
+          let type = row === 3 ? 4 : row === 2 ? 2 : row === 1 ? 1 : 3;
+          if(row === 0 && (i === 0 || i === 9)) type = 0;
+          const hp = [1, 2, 3, 3, 2][type] + (loop > 0 ? 1 : 0);
+          enemies.push({
+            home, x: home, z: tz + 22, targetZ: tz,
+            type, hp, maxHp: hp, shieldHp: type === 3 ? 3 : 0, hit: 0,
+            phase: i * 0.7 + row, sniperCharge: 0, sniperX: home,
+            diving: false, diveT: 0, diveStartX: 0, diveStartZ: 0, diveTargetX: 0, diveFired: false,
+            entering: true
+          });
+        }
+      }
+    }
+    nemesisPass(w);
+    const sName = SECTORS[themeIdx].name;
+    const heatNote = riftHeat >= 45 ? '  //  HEAT ' + heatTier().name : '';
+    const aceNote = enemies.some(e => e.type === 5) ? '  •  VOID LEECHES INBOUND' : '';
+    triggerBanner('SECTOR ' + String(w).padStart(2, '0'), sName + (loop > 0 ? ' // LOOP ' + (loop + 1) : '') + heatNote + aceNote, SECTORS[themeIdx].accent, 2.3);
+  }
+}
+
+function reset(startPlaying = false){
+  const ship = getShip();
+  mods = {
+    dashCdMult: 1, parryRadiusMult: 1, fireRateMult: 1, dmgMult: 1,
+    shieldMaxBonus: 0, wellCdMult: 1, wellRadiusMult: 1,
+    magnet: false, odGainMult: 1, odDurationBonus: 0
+  };
+  modsTaken = [];
+  modChoices = [];
+  player = {
+    x: 0, v: 0, safe: 0, dash: 0, dashCd: 0, dashDir: 0,
+    roll: 0, recoil: 0, counter: 0, wellCd: 0, chainLock: 0
+  };
+  enemies = []; shots = []; bits = []; shards = []; rings = []; popups = []; powerups = []; ghosts = [];
+  drones = []; wells = []; meteors = []; wingTrails = [[], []];
+  ufo = null; boss = null;
+  shields = [-9, 0, 9].map(x => ({x, hp: 6, maxHp: 6, hit: 0}));
+  score = 0; lives = ship.lives; time = 0; fire = 0;
+  shake = 0; flash = 0; flashColor = '#fa1748'; chroma = 0; hitstop = 0; eclipseSurge = 0;
+  combo = 0; comboTimer = 0; maxCombo = 0;
+  stylePoints = 0; peakStyleIdx = 0;
+  riftHeat = 0; peakHeat = 0; shear = null; shearTimer = 28; breachWarn = 0;
+  overdrive = 0; overdriveTimer = 0;
+  weapon = 'standard'; weaponTimer = 0; weaponMax = 7;
+  bannerTimer = 0; waveClearTimer = 0;
+  kills = 0; grazes = 0; parries = 0; dashParryCount = 0;
+  camX = 0; camRoll = 0; camZoom = 1;
+  mode = startPlaying ? 'play' : 'ready';
+  spawnWave(1);
+}
+reset(false);
+
+// ===================== ABILITIES & INPUT =====================
+function triggerDash(dirSign){
+  if(mode !== 'play' || player.dash > 0 || player.dashCd > 0) return;
+  const ship = getShip();
+  const d = dirSign || (player.v >= 0 ? 1 : -1);
+  player.dash = 0.23;
+  player.dashCd = ship.dashCd * mods.dashCdMult;
+  player.dashDir = d;
+  player.safe = max(player.safe, 0.24);
+  player.v = d * (ship.speed * 2.05);
+  dashParryCount = 0;
+  shake = max(shake, 3.5);
+  sfxDash();
+  rings.push({x: player.x, y: 0, z: rail(player.x), r: 0.4, maxR: 2.8, life: 0.25, maxLife: 0.25, col: ship.col});
+}
+
+function triggerSingularityWell(){
+  if(mode !== 'play' || player.wellCd > 0) return;
+  player.wellCd = wellMaxCd();
+  wells.push({
+    x: player.x, z: rail(player.x) + 1.8, vz: 26,
+    state: 'travel', life: 2.7, maxLife: 2.7,
+    radius: 4.55 * mods.wellRadiusMult,
+    eaten: 0, tick: 0
+  });
+  shake = max(shake, 4.5);
+  sfxSingularityLaunch();
+  popups.push({x: player.x, y: 1.5, z: rail(player.x) + 2, text: 'SINGULARITY DEPLOYED', col: VIOLET, life: 0.9, maxLife: 0.9, size: 19});
+}
+
+function triggerOverdrive(){
+  if(mode !== 'play' || overdrive < 100 || overdriveTimer > 0) return;
+  overdrive = 0;
+  overdriveTimer = odMaxDuration();
+  player.safe = max(player.safe, 0.55);
+  addHeat(6);
+  shake = 15;
+  chroma = 0.95;
+  hitstop = 0.055;
+  flash = 0.42;
+  flashColor = getShip().col;
+  eclipseSurge = 1.0;
+  sfxOverdrive();
+  addStyle(25);
+  triggerBanner('RIFT OVERDRIVE', getShip().name + ' • HYPER CANNONS • 1.35x SCORE', getShip().col, 1.7);
+  rings.push({x: player.x, y: 0, z: rail(player.x) + 1, r: 0.8, maxR: 28, life: 0.55, maxLife: 0.55, col: CYAN});
+  rings.push({x: player.x, y: 0, z: rail(player.x) + 1, r: 0.4, maxR: 20, life: 0.45, maxLife: 0.45, col: VIOLET});
+
+  let cleared = 0;
+  shots = shots.filter(b => {
+    if(b.v < 0){
+      cleared++;
+      burst(b.x, b.z, CYAN, 7);
+      addScore(60, b.x, b.z, CYAN, false);
+      return false;
+    }
+    return true;
+  });
+  if(cleared > 0) popups.push({x: player.x, y: 1.6, z: rail(player.x) + 3, text: 'EVENT CLEAR +' + (cleared * 60), col: GOLD, life: 1.1, maxLife: 1.1, size: 22});
+}
+
+function startRun(){
+  lives = getShip().lives;
+  player.safe = max(player.safe, 0.85);
+  mode = 'play';
+}
+
+function openBriefing(from){
+  briefReturn = from || 'ready';
+  briefPage = 0;
+  mode = 'briefing';
+  sfxTone(520, 780, 0.14, 0.07);
+}
+function closeBriefing(){
+  mode = briefReturn || 'ready';
+  sfxTone(420, 240, 0.1, 0.05);
+}
+function turnBriefing(delta){
+  briefPage = (briefPage + delta + BRIEFING.length) % BRIEFING.length;
+  sfxTone(640, 880, 0.08, 0.05);
+}
+
+addEventListener('keydown', e => {
+  const valid = ['ArrowLeft','ArrowRight','ArrowUp','KeyA','KeyD','KeyW','KeyE','KeyX','KeyQ','KeyF','Space','Enter','ShiftLeft','ShiftRight','KeyP','KeyM','KeyH','Escape','Digit1','Digit2','Digit3'];
+  if(!valid.includes(e.code)) return;
+  e.preventDefault();
+  if(e.repeat) return;
+  initAudio();
+
+  if(e.code === 'KeyM'){ toggleMute(); return; }
+
+  if(mode === 'briefing'){
+    if(e.code === 'Escape' || e.code === 'KeyH' || e.code === 'Enter' || e.code === 'Space') closeBriefing();
+    else if(e.code === 'ArrowLeft' || e.code === 'KeyA') turnBriefing(-1);
+    else if(e.code === 'ArrowRight' || e.code === 'KeyD') turnBriefing(1);
+    return;
+  }
+
+  // Hangar ship select on Title Screen
+  if(mode === 'ready'){
+    if(e.code === 'KeyH'){ openBriefing('ready'); return; }
+    if(e.code === 'Digit1'){ selectedShipIdx = 0; lives = getShip().lives; sfxTone(520, 740, 0.12, 0.08); return; }
+    if(e.code === 'Digit2'){ selectedShipIdx = 1; lives = getShip().lives; sfxTone(620, 880, 0.12, 0.08); return; }
+    if(e.code === 'Digit3'){ selectedShipIdx = 2; lives = getShip().lives; sfxTone(440, 660, 0.12, 0.08); return; }
+    if(e.code === 'ArrowLeft' || e.code === 'KeyA'){
+      selectedShipIdx = (selectedShipIdx + 2) % 3; lives = getShip().lives; sfxTone(520, 680, 0.1, 0.07); return;
+    }
+    if(e.code === 'ArrowRight' || e.code === 'KeyD'){
+      selectedShipIdx = (selectedShipIdx + 1) % 3; lives = getShip().lives; sfxTone(520, 680, 0.1, 0.07); return;
+    }
+    if(e.code === 'Enter' || e.code === 'Space'){
+      startRun();
+      return;
+    }
+    return;
+  }
+
+  // Sector Upgrade Draft selection
+  if(mode === 'upgrade'){
+    if(e.code === 'Digit1') selectMod(0);
+    else if(e.code === 'Digit2') selectMod(1);
+    else if(e.code === 'Digit3') selectMod(2);
+    return;
+  }
+
+  if(e.code === 'KeyP' || e.code === 'Escape'){
+    if(mode === 'play') mode = 'paused';
+    else if(mode === 'paused') mode = 'play';
+    return;
+  }
+  if((mode === 'won' || mode === 'lost') && e.code === 'KeyH'){
+    openBriefing(mode);
+    return;
+  }
+  if(e.code === 'Enter'){
+    if(mode === 'won' || mode === 'lost') reset(true);
+    else if(mode === 'paused') mode = 'play';
+    return;
+  }
+  if(mode === 'paused' || mode === 'lost' || mode === 'won') return;
+
+  const now = performance.now();
+  if(e.code === 'ArrowLeft' || e.code === 'KeyA'){
+    if(lastTapDir === -1 && now - lastTapTime < 230) triggerDash(-1);
+    lastTapDir = -1; lastTapTime = now;
+  }
+  if(e.code === 'ArrowRight' || e.code === 'KeyD'){
+    if(lastTapDir === 1 && now - lastTapTime < 230) triggerDash(1);
+    lastTapDir = 1; lastTapTime = now;
+  }
+  if(e.code === 'ShiftLeft' || e.code === 'ShiftRight'){
+    const ax = Number(keys.has('ArrowRight') || keys.has('KeyD')) - Number(keys.has('ArrowLeft') || keys.has('KeyA'));
+    triggerDash(ax);
+  }
+  if(e.code === 'KeyQ' || e.code === 'KeyF'){
+    triggerSingularityWell();
+  }
+  if(e.code === 'KeyE' || e.code === 'KeyX' || e.code === 'KeyW' || e.code === 'ArrowUp'){
+    triggerOverdrive();
+  }
+  keys.add(e.code);
+});
+
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => {
+  keys.clear();
+  if(mode === 'play') mode = 'paused';
+});
+
+canvas.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  if(mode === 'play') triggerSingularityWell();
+});
+
+canvas.addEventListener('pointermove', e => {
+  const rectB = canvas.getBoundingClientRect();
+  mouseX = (e.clientX - rectB.left) * (1600 / rectB.width);
+  mouseY = (e.clientY - rectB.top) * (900 / rectB.height);
+});
+
+canvas.addEventListener('pointerdown', e => {
+  initAudio();
+  const rectB = canvas.getBoundingClientRect();
+  const cx = (e.clientX - rectB.left) * (1600 / rectB.width);
+  const cy = (e.clientY - rectB.top) * (900 / rectB.height);
+
+  if(mode === 'briefing'){
+    if(cx >= 70 && cx <= 230 && cy >= 390 && cy <= 510) turnBriefing(-1);
+    else if(cx >= 1370 && cx <= 1530 && cy >= 390 && cy <= 510) turnBriefing(1);
+    else if(cy >= 800 && cy <= 870) closeBriefing();
+    return;
+  }
+  if(mode === 'ready'){
+    // Check click on the 3 Ship Hangar cards (y: 472..594)
+    for(let i = 0; i < 3; i++){
+      const x0 = 290 + i * 355;
+      if(cx >= x0 && cx <= x0 + 310 && cy >= 472 && cy <= 594){
+        selectedShipIdx = i; lives = getShip().lives;
+        sfxTone(520 + i * 110, 760 + i * 110, 0.12, 0.08);
+        return;
+      }
+    }
+    if(cx >= 500 && cx <= 1100 && cy >= 746 && cy <= 792){
+      openBriefing('ready');
+      return;
+    }
+    startRun();
+    return;
+  }
+  if(mode === 'upgrade'){
+    for(let i = 0; i < 3; i++){
+      const x0 = 240 + i * 385;
+      if(cx >= x0 && cx <= x0 + 350 && cy >= 330 && cy <= 575){
+        selectMod(i);
+        return;
+      }
+    }
+    return;
+  }
+  if(mode === 'won' || mode === 'lost'){
+    if(cx >= 520 && cx <= 1080 && cy >= 656 && cy <= 708) openBriefing(mode);
+    else reset(true);
+  }
+  else if(mode === 'paused') mode = 'play';
+  else if(mode === 'play' && e.button === 2) triggerSingularityWell();
+});
+
+// Optional Gamepad Polling
+function pollGamepad(){
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  const gp = pads && pads[0];
+  if(!gp) return 0;
+  const pressed = i => gp.buttons[i] && gp.buttons[i].pressed;
+  const edge = i => { const cur = pressed(i), prev = !!gpPrev[i]; gpPrev[i] = cur; return cur && !prev; };
+
+  if(mode === 'briefing'){
+    if(edge(14) || edge(4)) turnBriefing(-1);
+    if(edge(15) || edge(5)) turnBriefing(1);
+    if(edge(0) || edge(1) || edge(9)) closeBriefing();
+    return 0;
+  }
+  if(mode === 'ready'){
+    if(edge(14) || edge(4)){ selectedShipIdx = (selectedShipIdx + 2) % 3; lives = getShip().lives; }
+    if(edge(15) || edge(5)){ selectedShipIdx = (selectedShipIdx + 1) % 3; lives = getShip().lives; }
+    if(edge(3)) openBriefing('ready');
+    if(edge(0) || edge(9)) startRun();
+  }
+  if((mode === 'lost' || mode === 'won') && edge(3)) openBriefing(mode);
+  if(mode === 'upgrade'){
+    if(edge(0) || edge(14)) selectMod(0);
+    if(edge(1)) selectMod(1);
+    if(edge(2) || edge(15)) selectMod(2);
+  }
+  if((mode === 'lost' || mode === 'won') && (edge(0) || edge(9))) reset(true);
+  if(mode === 'play'){
+    if(pressed(0) || pressed(7)) keys.add('__gpFire'); else keys.delete('__gpFire');
+    if(edge(1) || edge(4)) triggerDash(gp.axes[0] > 0.25 ? 1 : gp.axes[0] < -0.25 ? -1 : 0);
+    if(edge(2) || edge(5)) triggerSingularityWell();
+    if(edge(3) || edge(6)) triggerOverdrive();
+    if(edge(9)) mode = 'paused';
+  } else if(mode === 'paused' && edge(9)){
+    mode = 'play';
+  }
+  const ax = abs(gp.axes[0]) > 0.2 ? gp.axes[0] : (pressed(15) ? 1 : pressed(14) ? -1 : 0);
+  return ax;
+}
+
+// ===================== EFFECTS & SCORING =====================
+function addScore(base, x, z, col = WHITE, useCombo = true){
+  const comboMult = useCombo ? max(1, min(8, 1 + floor(combo / 2))) : 1;
+  const styleMult = useCombo ? STYLE_RANKS[getStyleRankIndex()].mult : 1;
+  const odBonus = overdriveTimer > 0 ? 1.35 : 1;
+  const heatMult = 1 + riftHeat / 260;
+  const pts = round(base * comboMult * styleMult * odBonus * heatMult);
+  score += pts;
+  if(score > highScore){
+    highScore = score;
+    try { localStorage.setItem('rift_squadron_nemesis_hi', String(highScore)); } catch {}
+  }
+  if(x !== undefined && pts >= 50){
+    popups.push({x, y: 0.7, z, text: '+' + pts, col, life: 0.78, maxLife: 0.78, size: pts >= 500 ? 25 : 18});
+  }
+}
+
+function registerKill(x, z, basePts, col, powerupChance = 0.07){
+  kills++;
+  combo++;
+  comboTimer = 3.6;
+  if(combo > maxCombo) maxCombo = combo;
+  addStyle(8 + min(6, combo));
+  addHeat(2.1);
+  if(overdriveTimer <= 0) overdrive = min(100, overdrive + (3.3 + min(2.2, combo * 0.25)) * mods.odGainMult);
+  addScore(basePts, x, z, col, true);
+
+  if(combo > 0 && combo % 5 === 0){
+    popups.push({x, y: 1.8, z, text: combo + ' HIT CHAIN!', col: GOLD, life: 1.05, maxLife: 1.05, size: 24});
+  }
+  if(random() < powerupChance){
+    spawnPowerup(x, z);
+  }
+}
+
+function burst(x, z, color, n, y0 = 0){
+  for(let i = 0; i < n; i++){
+    let a = random() * PI * 2, r = 1.5 + random() * 8.5;
+    bits.push({
+      x, z, y: y0,
+      vx: cos(a) * r, vz: sin(a) * r, vy: random() * 8.5 - 1,
+      life: 0.22 + random() * 0.48, maxLife: 0.7,
+      color: i % 3 ? color : '#fffacf'
+    });
+  }
+}
+
+function shatter(x, z, color, count = 8){
+  for(let i = 0; i < count; i++){
+    let a = random() * PI * 2, spd = 2.5 + random() * 6.5;
+    shards.push({
+      x, y: 0.2, z,
+      vx: cos(a) * spd, vy: 3 + random() * 6, vz: sin(a) * spd,
+      rot: random() * PI * 2, vrot: (random() - 0.5) * 14,
+      size: 0.26 + random() * 0.36,
+      col: i % 2 ? color : '#d8e8ff',
+      life: 0.55 + random() * 0.45, maxLife: 1.0
+    });
+  }
+  rings.push({x, y: 0, z, r: 0.3, maxR: 3.4, life: 0.32, maxLife: 0.32, col: color});
+}
+
+const POWERUP_TYPES = [
+  {id: 'spread', label: 'TRIPLE PLASMA', col: CYAN},
+  {id: 'railgun', label: 'PIERCING RAIL', col: GOLD},
+  {id: 'drone', label: 'WINGMAN DRONE', col: VIOLET},
+  {id: 'shield', label: 'AEGIS REPAIR', col: GREEN}
+];
+
+function spawnPowerup(x, z, forcedId = null){
+  let pick;
+  if(forcedId){
+    pick = POWERUP_TYPES.find(t => t.id === forcedId);
+  } else {
+    const shieldSum = shields.reduce((a, s) => a + s.hp, 0);
+    const pool = [...POWERUP_TYPES];
+    if(shieldSum < 12) pool.push(POWERUP_TYPES[3]);
+    if(drones.length < 3) pool.push(POWERUP_TYPES[2]);
+    pick = pool[floor(random() * pool.length)];
+  }
+  powerups.push({x, z, type: pick.id, label: pick.label, col: pick.col, phase: random() * PI * 2});
+}
+
+function applyPowerup(pu){
+  sfxPowerup();
+  burst(pu.x, rail(pu.x), pu.col, 24);
+  rings.push({x: player.x, y: 0, z: rail(player.x), r: 0.4, maxR: 3.8, life: 0.36, maxLife: 0.36, col: pu.col});
+  popups.push({x: player.x, y: 1.7, z: rail(player.x) + 2, text: pu.label + '!', col: pu.col, life: 1.25, maxLife: 1.25, size: 25});
+  addScore(250, undefined, undefined, pu.col, false);
+  overdrive = min(100, overdrive + 8 * mods.odGainMult);
+
+  if(pu.type === 'spread'){
+    weapon = 'spread'; weaponTimer = 7.2; weaponMax = 7.2;
+  } else if(pu.type === 'railgun'){
+    weapon = 'railgun'; weaponTimer = 6.4; weaponMax = 6.4;
+  } else if(pu.type === 'drone'){
+    if(drones.length < 3){
+      const sides = [-1, 1, 0];
+      const used = drones.map(d => d.side);
+      const side = sides.find(s => !used.includes(s)) ?? 0;
+      drones.push({side, x: player.x + side * 2.1, z: rail(player.x), phase: random() * PI * 2, fire: 0.2});
+    } else {
+      addScore(600, player.x, rail(player.x) + 3, VIOLET, false);
+    }
+  } else if(pu.type === 'shield'){
+    for(const s of shields){
+      s.hp = min(s.maxHp, s.hp + 3);
+      s.hit = 0.25;
+      burst(s.x, 7, GREEN, 10);
+    }
+  }
+}
+
+function hurtPlayer(breach = false){
+  if(mode !== 'play') return;
+  if(breach && player.dash > 0) return;
+  if(!breach && player.safe > 0) return;
+  lives--;
+  combo = 0; comboTimer = 0;
+  stylePoints = max(0, stylePoints - (breach ? 22 : 42));
+  riftHeat = max(0, riftHeat - (breach ? 8 : 26));
+  player.safe = breach ? 0.2 : 1.15;
+  shake = 14;
+  chroma = 1.0;
+  hitstop = 0.06;
+  flash = 0.58;
+  flashColor = '#fa1748';
+  burst(player.x, rail(player.x), GOLD, 48);
+  shatter(player.x, rail(player.x), PINK, 10);
+  sfxExplosion(1.5);
+  if(lives <= 0) finish('lost');
+}
+
+function finish(result){
+  mode = result;
+  shots = [];
+  sfxTone(result === 'won' ? 240 : 155, result === 'won' ? 980 : 26, 1.3, 0.14, 'triangle');
+}
+
+// ===================== DASH-PARRY / REFLECT SYSTEM =====================
+function reflectBolt(b){
+  const p = player;
+  const isSniper = b.sniper;
+  Object.assign(b, {
+    kind: 'return',
+    color: isSniper ? GOLD : GREEN,
+    dmg: isSniper ? 4.6 : (b.leech ? 2.7 : 2.05),
+    v: isSniper ? 68 : 46,
+    vx: 0,
+    pierce: !!isSniper,
+    sniper: false,
+    homing: false,
+    leech: false,
+    mine: false,
+    trail: []
+  });
+  parries++;
+  dashParryCount++;
+  addStyle(isSniper ? 28 : 14);
+  addHeat(isSniper ? 6.5 : b.leech ? 5 : 3.6);
+  if(!overdriveTimer) overdrive = min(100, overdrive + (isSniper ? 14 : b.leech ? 12 : 8) * mods.odGainMult);
+  addScore(isSniper ? 520 : b.leech ? 340 : 180, undefined, undefined, b.color, false);
+  burst(b.x, b.z, b.color, isSniper ? 32 : 18);
+  rings.push({x: b.x, y: 0, z: b.z, r: 0.3, maxR: isSniper ? 8.5 : 5.2, life: 0.38, maxLife: 0.38, col: b.color});
+
+  // Chain-Parry Dash Reset synergy!
+  if(dashParryCount === 1){
+    p.dashCd *= 0.64;
+  } else if(dashParryCount >= 2){
+    // One free chain, then a short lock so storms can't loop forever.
+    if(p.chainLock > 0) p.dashCd = min(p.dashCd, 0.42);
+    else { p.dashCd = 0; p.chainLock = 0.55; }
+  }
+
+  if(!p.counter || isSniper || dashParryCount === 2){
+    hitstop = isSniper ? 0.065 : 0.045;
+    sfxTone(isSniper ? 520 : 370, isSniper ? 2080 : 1480, 0.24, 0.12, 'triangle');
+    sfxTone(isSniper ? 1040 : 740, 1680, 0.36, 0.075, 'sine', 0.055);
+    const callout = isSniper ? 'SNIPER PARRY!!' : dashParryCount >= 2 ? 'STORM PARRY • DASH RESET!' : 'REFLECT';
+    popups.push({x: p.x, y: 2.1, z: 3, text: callout, col: isSniper ? GOLD : GREEN, life: 0.9, maxLife: 0.9, size: isSniper ? 28 : 23});
+  }
+  p.counter = 0.4;
+}
+
+function guideBolt(b, dt){
+  let best = Infinity, target = null;
+  for(const e of enemies){
+    if(e.z < b.z - 0.5) continue;
+    const cost = hypot(e.x - b.x, e.z - b.z);
+    if(cost < best){ best = cost; target = e; }
+  }
+  if(!target && boss && boss.dying <= 0 && boss.z > b.z) target = boss;
+  b.trail.push([b.x, 0, b.z]);
+  if(b.trail.length > 16) b.trail.shift();
+  if(target && !b.pierce){
+    const dx = target.x - b.x, dz = max(0.1, target.z - b.z);
+    const speed = 56 / max(1, hypot(dx, dz));
+    b.vx = dx * speed; b.v = max(6, dz * speed);
+  } else if(!b.pierce){
+    b.vx = 0; b.v = 52;
+  }
+}
+
+// ===================== UPDATE LOOP =====================
+function update(dt){
+  updateMusic();
+  const gpAxis = pollGamepad();
+  time += dt;
+  beatPulse = max(0, beatPulse - dt * 4.5);
+  shake = max(0, shake - dt * 26);
+  flash = max(0, flash - dt * 2.1);
+  chroma = max(0, chroma - dt * 3.2);
+  eclipseSurge = max(0, eclipseSurge - dt * 1.4);
+  if(bannerTimer > 0) bannerTimer = max(0, bannerTimer - dt);
+
+  // Ambient stars, meteors, canyon storm lightning, embers
+  if(random() < dt * 0.5){
+    shootingStars.push({x: random() * 1400 + 100, y: 20 + random() * 120, vx: (random() > 0.5 ? 1 : -1) * (420 + random() * 340), vy: 90 + random() * 110, life: 0.45, maxLife: 0.45});
+  }
+  for(let i = shootingStars.length - 1; i >= 0; i--){
+    const s = shootingStars[i]; s.x += s.vx * dt; s.y += s.vy * dt;
+    if((s.life -= dt) <= 0) shootingStars.splice(i, 1);
+  }
+  const curT = SECTORS[currentThemeIdx % SECTORS.length];
+  if((curT.storm || eclipseSurge > 0.2) && random() < dt * (eclipseSurge > 0.2 ? 3.2 : 0.7)){
+    const side = random() > 0.5 ? 1 : -1;
+    const pts = [];
+    let lx = 800 + side * (360 + random() * 360), ly = 30;
+    for(let j = 0; j < 7; j++){
+      pts.push([lx, ly]);
+      lx += (random() - 0.5) * 95;
+      ly += 42 + random() * 45;
+    }
+    lightningBolts.push({pts, col: curT.accent, life: 0.22, maxLife: 0.22});
+  }
+  for(let i = lightningBolts.length - 1; i >= 0; i--){
+    if((lightningBolts[i].life -= dt) <= 0) lightningBolts.splice(i, 1);
+  }
+  for(const em of embers){
+    em.y += em.vy * dt;
+    if(em.y > 12){ em.y = -1.2; em.z = random() * 65; }
+  }
+
+  // Particles always animate
+  bits = bits.filter(b => {
+    b.x += b.vx * dt; b.z += b.vz * dt; b.y += b.vy * dt; b.vy -= 14 * dt;
+    if(b.y < -1.2){ b.y = -1.2; b.vy = abs(b.vy) * 0.35; b.vx *= 0.7; b.vz *= 0.7; }
+    return (b.life -= dt) > 0;
+  });
+  shards = shards.filter(s => {
+    s.x += s.vx * dt; s.y += s.vy * dt; s.z += s.vz * dt;
+    s.vy -= 15 * dt; s.rot += s.vrot * dt;
+    if(s.y < -1.15){ s.y = -1.15; s.vy = abs(s.vy) * 0.4; s.vx *= 0.72; s.vz *= 0.72; }
+    return (s.life -= dt) > 0;
+  });
+  rings = rings.filter(r => {
+    r.life -= dt;
+    const p = 1 - max(0, r.life) / r.maxLife;
+    r.r = r.maxR * (1 - (1 - p) * (1 - p));
+    return r.life > 0;
+  });
+  popups = popups.filter(p => { p.y += dt * 2.4; return (p.life -= dt) > 0; });
+  ghosts = ghosts.filter(g => (g.life -= dt) > 0);
+
+  if(mode === 'ready' || mode === 'briefing'){
+    camX = sin(time * 0.45) * 1.4;
+    camRoll = sin(time * 0.45) * 0.008;
+    return;
+  }
+  if(mode !== 'play') return;
+
+  if(hitstop > 0){ hitstop = max(0, hitstop - dt); return; }
+
+  // Style & Combo decay
+  stylePoints = max(0, stylePoints - dt * (stylePoints > 120 ? 13 : 7.4));
+  if(comboTimer > 0){
+    comboTimer -= dt;
+    if(comboTimer <= 0) combo = 0;
+  }
+  if(overdriveTimer > 0){
+    overdriveTimer = max(0, overdriveTimer - dt);
+    if(random() < dt * 28){
+      bits.push({
+        x: player.x + (random() - 0.5) * 1.4, z: rail(player.x) - 0.6, y: 0,
+        vx: (random() - 0.5) * 2, vz: -9, vy: random() * 2,
+        life: 0.25, maxLife: 0.25, color: random() > 0.4 ? getShip().col : PINK
+      });
+    }
+  }
+  if(weaponTimer > 0){
+    weaponTimer -= dt;
+    if(weaponTimer <= 0) weapon = 'standard';
+  }
+
+  // Player physics & barrel-roll dash
+  const ship = getShip();
+  const p = player;
+  p.safe = max(0, p.safe - dt);
+  p.dashCd = max(0, p.dashCd - dt);
+  p.wellCd = max(0, p.wellCd - dt);
+  p.counter = max(0, p.counter - dt);
+  p.chainLock = max(0, p.chainLock - dt);
+  p.recoil = max(0, p.recoil - dt * 5);
+  breachWarn = max(0, breachWarn - dt);
+  riftHeat = max(0, riftHeat - dt * (2.15 + riftHeat * 0.01));
+  fire = max(0, fire - dt);
+
+  const kbAxis = Number(keys.has('ArrowRight') || keys.has('KeyD')) - Number(keys.has('ArrowLeft') || keys.has('KeyA'));
+  const axis = kbAxis !== 0 ? kbAxis : gpAxis;
+
+  if(p.dash > 0){
+    p.dash = max(0, p.dash - dt);
+    p.v = p.dashDir * (ship.speed * 2.05);
+    p.roll = p.dashDir * (1 - p.dash / 0.23) * PI * 2;
+    if(random() < dt * 45){
+      ghosts.push({x: p.x, z: rail(p.x), roll: p.roll, life: 0.22, maxLife: 0.22});
+    }
+    if(p.dash <= 0) p.roll = 0;
+  } else {
+    const maxSpd = ship.speed * (overdriveTimer > 0 ? 1.18 : 1.0);
+    p.v += (axis * maxSpd - p.v) * (1 - exp(-dt * 23));
+    p.roll *= exp(-dt * 14);
+  }
+  p.x = max(-13, min(13, p.x + p.v * dt));
+
+  // Record glowing wingtip ribbon trails!
+  for(let sIdx = 0; sIdx < 2; sIdx++){
+    const sign = sIdx === 0 ? -1 : 1;
+    wingTrails[sIdx].push([p.x + sign * 1.48, 0.04, rail(p.x) - 1.1]);
+    if(wingTrails[sIdx].length > 14) wingTrails[sIdx].shift();
+  }
+
+  // Dynamic 3D Camera
+  camX += (p.x * 0.24 - camX) * (1 - exp(-dt * 7));
+  camRoll += (-p.v * 0.0014 - camRoll) * (1 - exp(-dt * 8));
+  const targetZoom = overdriveTimer > 0 ? 1.032 : (boss && boss.state === 'enter' ? 1.04 : 1.0);
+  camZoom += (targetZoom - camZoom) * (1 - exp(-dt * 5.5));
+
+  // Update Wingman Drones
+  for(const d of drones){
+    const tx = d.side === 0 ? p.x : max(-13.6, min(13.6, p.x + d.side * 2.2));
+    const tz = d.side === 0 ? rail(p.x) + 1.55 : rail(tx) - 0.15;
+    d.x += (tx - d.x) * (1 - exp(-dt * 12));
+    d.z += (tz - d.z) * (1 - exp(-dt * 12));
+    d.phase += dt * 4;
+    d.fire = (d.fire || 0) - dt;
+  }
+
+  // Player Firing (Distinct per Ship + Weapon + Overdrive!)
+  const triggerHeld = keys.has('Space') || keys.has('__gpFire');
+  if(triggerHeld && fire <= 0){
+    const z0 = rail(p.x) + 1.1;
+    p.recoil = 1;
+    const dm = mods.dmgMult;
+
+    if(overdriveTimer > 0){
+      fire = 0.132 * mods.fireRateMult;
+      if(ship.id === 'phantom'){
+        for(const dx of [-0.7, 0.7]){
+          shots.push({x: p.x + dx, z: z0, v: 52, vx: dx * 2.4, dmg: 0.95 * dm, pierce: false, color: GREEN, kind: 'return', trail: []});
+        }
+        shots.push({x: p.x, z: z0 + 0.3, v: 56, vx: 0, dmg: 1.05 * dm, pierce: false, color: CYAN, kind: 'od'});
+      } else if(ship.id === 'titan'){
+        for(const dx of [-0.65, 0.65]){
+          shots.push({x: p.x + dx, z: z0 + 0.3, v: 68, vx: 0, dmg: 1.42 * dm, pierce: true, color: GOLD, kind: 'rail'});
+        }
+      } else {
+        for(const dx of [-0.55, 0.55]){
+          shots.push({x: p.x + dx, z: z0, v: 54, vx: dx * 1.8, dmg: 0.92 * dm, pierce: false, color: CYAN, kind: 'od'});
+        }
+        shots.push({x: p.x, z: z0 + 0.3, v: 60, vx: 0, dmg: 1.2 * dm, pierce: true, color: GOLD, kind: 'od'});
+      }
+      sfxLaser('od');
+    } else if(weapon === 'railgun'){
+      fire = 0.34 * mods.fireRateMult;
+      shots.push({x: p.x, z: z0 + 0.4, v: 76, vx: 0, dmg: 2.15 * dm, pierce: true, color: GOLD, kind: 'rail'});
+      shake = max(shake, 2.2);
+      sfxLaser('rail');
+    } else if(weapon === 'spread'){
+      fire = 0.25 * mods.fireRateMult;
+      for(const vx of [-3.2, 0, 3.2]){
+        shots.push({x: p.x + vx * 0.1, z: z0, v: 46, vx, dmg: 0.7 * dm, pierce: false, color: CYAN, kind: 'spread'});
+      }
+      sfxLaser('spread');
+    } else {
+      fire = ship.fireRate * mods.fireRateMult;
+      if(ship.id === 'phantom'){
+        for(const [dx, vx] of [[-0.55, -1.1], [0, 0], [0.55, 1.1]]){
+          shots.push({x: p.x + dx, z: z0, v: 48, vx, dmg: 0.4 * dm, pierce: false, color: GREEN, kind: 'std'});
+        }
+        sfxLaser('spread');
+      } else if(ship.id === 'titan'){
+        for(const dx of [-0.62, 0.62]){
+          shots.push({x: p.x + dx, z: z0, v: 42, vx: 0, dmg: 0.86 * dm, pierce: false, color: GOLD, kind: 'heavy'});
+        }
+        sfxLaser('heavy');
+      } else {
+        shots.push({x: p.x - 0.42, z: z0, v: 46, vx: 0, dmg: 0.55 * dm, pierce: false, color: CYAN, kind: 'std'});
+        shots.push({x: p.x + 0.42, z: z0, v: 46, vx: 0, dmg: 0.55 * dm, pierce: false, color: CYAN, kind: 'std'});
+        sfxLaser('std');
+      }
+    }
+  }
+  if(triggerHeld){
+    for(const d of drones){
+      if((d.fire || 0) <= 0){
+        d.fire = 0.48;
+        shots.push({x: d.x, z: d.z + 0.8, v: 46, vx: 0, dmg: 0.38 * mods.dmgMult, pierce: false, color: VIOLET, kind: 'drone'});
+      }
+    }
+  }
+
+  for(const s of shields) s.hit = max(0, s.hit - dt);
+
+  // Update Gravity Singularity Wells!
+  wells = wells.filter(w => {
+    if(w.state === 'travel'){
+      w.z += w.vz * dt;
+      // Trigger anchor if near an enemy, boss, or z >= 25
+      const hitEnemy = enemies.some(e => hypot(e.x - w.x, e.z - w.z) < 2.2) || (boss && hypot(boss.x - w.x, boss.z - w.z) < 4.5);
+      if(hitEnemy || w.z >= 25){
+        w.state = 'active';
+        rings.push({x: w.x, y: 0, z: w.z, r: 0.5, maxR: w.radius, life: 0.4, maxLife: 0.4, col: VIOLET});
+        sfxTone(90, 42, 0.4, 0.14, 'sine');
+      }
+      return w.z < 55;
+    }
+    // Active Singularity: pull & shred enemy bullets, drag & damage enemies!
+    w.life -= dt;
+    w.tick -= dt;
+    // Eat enemy bullets inside radius
+    shots = shots.filter(b => {
+      if(b.v < 0){
+        const dist = hypot(b.x - w.x, b.z - w.z);
+        if(dist < w.radius * 1.15){
+          b.x += (w.x - b.x) * min(1, dt * 8);
+          b.z += (w.z - b.z) * min(1, dt * 8);
+          if(dist < 1.6){
+            w.eaten++;
+            burst(b.x, b.z, VIOLET, 4);
+            addScore(40, undefined, undefined, VIOLET, false);
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+
+    // Pull & tick-damage enemies
+    const doTick = w.tick <= 0;
+    if(doTick) w.tick = 0.24;
+    for(let i = enemies.length - 1; i >= 0; i--){
+      const e = enemies[i];
+      const dist = hypot(e.x - w.x, e.z - w.z);
+      if(dist < w.radius){
+        if(!e.entering){
+          e.home += (w.x - e.x) * dt * 1.3;
+          e.targetZ += (w.z - e.z) * dt * 0.9;
+        }
+        if(doTick){
+          const tick = e.shieldHp > 0 ? 0.22 : 0.38;
+          if(e.shieldHp > 0) e.shieldHp = max(0, e.shieldHp - tick);
+          else e.hp -= tick;
+          e.hit = 0.12;
+          if(e.hp <= 0){
+            const col = ENEMY_COLOR[e.type];
+            enemies.splice(i, 1);
+            burst(e.x, e.z, col, 22); shatter(e.x, e.z, col, 6);
+            sfxExplosion(0.8);
+            registerKill(e.x, e.z, enemyScore(e.type), col, 0.08);
+          }
+        }
+      }
+    }
+    if(boss && boss.dying <= 0 && doTick && hypot(boss.x - w.x, boss.z - w.z) < w.radius + 2.2){
+      const wingsUp = boss.wings.filter(ww => ww.alive).length;
+      const mult = boss.exposed > 0 ? 0.7 : (wingsUp === 0 ? 0.45 : 0.1);
+      boss.hp = max(1, boss.hp - 0.42 * mult);
+      boss.hit = 0.1;
+    }
+
+    // Supernova Collapse when expired!
+    if(w.life <= 0){
+      sfxSingularityCollapse();
+      shake = max(shake, 9);
+      chroma = max(chroma, 0.55);
+      rings.push({x: w.x, y: 0, z: w.z, r: 0.6, maxR: w.radius * 1.5, life: 0.5, maxLife: 0.5, col: GOLD});
+      rings.push({x: w.x, y: 0, z: w.z, r: 0.3, maxR: w.radius * 1.2, life: 0.4, maxLife: 0.4, col: VIOLET});
+      burst(w.x, w.z, VIOLET, 44);
+      shatter(w.x, w.z, GOLD, 12);
+      const blastDmg = 2.15 + w.eaten * 0.22;
+      for(let i = enemies.length - 1; i >= 0; i--){
+        const e = enemies[i];
+        if(hypot(e.x - w.x, e.z - w.z) < w.radius * 1.25){
+          if(e.shieldHp > 0){ e.shieldHp = 0; e.hp -= blastDmg * 0.45; }
+          else e.hp -= blastDmg;
+          if(e.hp <= 0){
+            const col = enemyColor(e.type);
+            enemies.splice(i, 1);
+            burst(e.x, e.z, col, 24); shatter(e.x, e.z, col, 7);
+            registerKill(e.x, e.z, round(enemyScore(e.type) * 1.1), col, 0.1);
+          } else { e.hit = 0.2; }
+        }
+      }
+      if(boss && boss.dying <= 0 && hypot(boss.x - w.x, boss.z - w.z) < w.radius * 1.35){
+        if(damageBossCore(blastDmg * 0.45, w.x, w.z)) shots = shots.filter(s => s.v > 0);
+      }
+      return false;
+    }
+    return true;
+  });
+
+  // Rift Meteors — paused during boss fights so the pattern stays readable
+  if(!boss){
+    meteorTimer -= dt;
+    if(meteorTimer <= 0){
+      meteorTimer = max(4.2, 8.5 - wave * 0.28) + random() * 3.5;
+      const count = wave >= 4 && random() < 0.5 ? 2 : 1;
+      for(let n = 0; n < count; n++){
+        const mx = (random() - 0.5) * 22;
+        const fast = 10 + random() * 5 + min(6, wave * 0.35);
+        meteors.push({x: mx, z: 56, vx: (random() - 0.5) * 4.2, vz: -fast, hp: 3, rot: random() * 6, vrot: (random() - 0.5) * 5, hit: 0});
+      }
+    }
+  }
+  meteors = meteors.filter(m => {
+    m.x += m.vx * dt; m.z += m.vz * dt; m.rot += m.vrot * dt; m.hit = max(0, m.hit - dt);
+    if(abs(m.z - rail(p.x)) < 1.15 && abs(m.x - p.x) < 1.35){
+      if(p.dash > 0){
+        shatter(m.x, m.z, GOLD, 10); burst(m.x, m.z, GOLD, 24);
+        sfxExplosion(0.9);
+        addScore(280, m.x, m.z, GOLD, true);
+        overdrive = min(100, overdrive + 7 * mods.odGainMult);
+        addHeat(2);
+        popups.push({x: m.x, y: 1.5, z: m.z, text: 'METEOR SHATTER!', col: GOLD, life: 0.9, maxLife: 0.9, size: 21});
+        return false;
+      }
+      hurtPlayer();
+      shatter(m.x, m.z, CORAL, 10);
+      return false;
+    }
+    return m.z > -3;
+  });
+
+  // Rift Shear — a sweeping curtain you have to leave or dash through
+  if(!boss && wave >= 2){
+    shearTimer -= dt;
+    if(shearTimer <= 0 && !shear){
+      const dir = random() > 0.5 ? 1 : -1;
+      shear = {dir, x: dir > 0 ? -16 : 16, warn: 1.05};
+      shearTimer = max(6.5, 13.5 - wave * 0.4 - riftHeat * 0.03) + random() * 2.5;
+      popups.push({x: player.x, y: 2.4, z: 6, text: 'RIFT SHEAR', col: CORAL, life: 1.1, maxLife: 1.1, size: 24});
+      sfxTone(180, 90, 0.45, 0.08, 'sawtooth');
+    }
+  }
+  if(shear){
+    if(shear.warn > 0) shear.warn -= dt;
+    else {
+      const spd = 10.5 + min(7, wave * 0.38) + riftHeat * 0.025;
+      shear.x += shear.dir * spd * dt;
+      if(abs(shear.x - p.x) < 1.2 && abs(rail(p.x) - 2) < 40){
+        hurtPlayer();
+      }
+      for(const s of shields){
+        if(s.hp && abs(s.x - shear.x) < 1.6 && random() < dt * 6){
+          s.hp = max(0, s.hp - 1); s.hit = 0.2;
+        }
+      }
+      if(abs(shear.x) > 18) shear = null;
+    }
+  }
+
+  // Power-ups sliding down the canyon (with optional Quantum Magnet!)
+  powerups = powerups.filter(pu => {
+    pu.z -= 7.8 * dt;
+    pu.phase += dt * 4.5;
+    if(mods.magnet && pu.z < 18){
+      pu.x += (p.x - pu.x) * min(1, dt * 5.5);
+    }
+    if(abs(pu.z - rail(p.x)) < 1.45 && abs(pu.x - p.x) < 2.0){
+      applyPowerup(pu);
+      return false;
+    }
+    return pu.z > -3;
+  });
+
+  // Mystery UFO Courier
+  if(!boss){
+    ufoTimer -= dt;
+    if(ufoTimer <= 0 && !ufo && enemies.length > 3){
+      const side = random() > 0.5 ? 1 : -1;
+      ufo = {x: -side * 19, vx: side * 9.2, z: 44, hp: 5, hit: 0, phase: 0, fire: 0.35};
+      ufoTimer = 16 + random() * 7;
+      sfxTone(520, 780, 0.35, 0.06, 'sine');
+    }
+  }
+  if(ufo){
+    ufo.x += ufo.vx * dt;
+    ufo.hit = max(0, ufo.hit - dt);
+    ufo.phase += dt * 7;
+    ufo.fire -= dt;
+    if(ufo.fire <= 0){
+      ufo.fire = 0.62;
+      const aim = (p.x - ufo.x) * 13 / max(6, ufo.z);
+      shots.push({x: ufo.x, z: ufo.z - 0.4, v: -14, vx: aim, color: GREEN});
+      sfxTone(640, 220, 0.12, 0.04, 'square');
+    }
+    if(abs(ufo.x) > 22) ufo = null;
+  }
+
+  // Regular Enemy Formation, Dive-Bombers & Prism Snipers
+  if(enemies.length > 0){
+    const intensity = max(0, 1 - enemies.length / 34);
+    const waveSpeed = 1 + (wave - 1) * 0.075 + riftHeat * 0.0016;
+    offset += dir * (1.38 + 1.65 * intensity) * waveSpeed * dt;
+    if(abs(offset) >= 2.35){
+      dir *= -1;
+      offset = 2.35 * Math.sign(offset);
+      advance += 0.7 + wave * 0.055 + riftHeat * 0.003;
+    }
+    const step = min(advance, dt * 3.4);
+    advance -= step;
+
+    diveTimer -= dt;
+    if(diveTimer <= 0 && !boss){
+      const candidates = enemies.filter(e => !e.diving && !e.entering && (e.type === 1 || e.type === 2 || e.type === 5));
+      const howMany = (wave >= 5 || riftHeat >= 62) && candidates.length > 1 ? 2 : 1;
+      for(let n = 0; n < howMany && candidates.length; n++){
+        const diver = candidates.splice(floor(random() * candidates.length), 1)[0];
+        diver.diving = true;
+        diver.diveT = 0;
+        diver.diveStartX = diver.x;
+        diver.diveStartZ = diver.z;
+        diver.diveTargetX = max(-11.5, min(11.5, p.x + (random() - 0.5) * 4));
+        diver.diveFired = 0;
+        sfxTone(740, 260, 0.28, 0.06, 'sawtooth');
+      }
+      diveTimer = max(1.55, 5.6 - wave * 0.18 - riftHeat * 0.005) * (0.8 + random() * 0.4);
+    }
+
+    for(const e of enemies){
+      e.hit = max(0, e.hit - dt);
+      if(e.entering){
+        e.z += (e.targetZ - e.z) * (1 - exp(-dt * 4.2));
+        e.x = e.home + offset;
+        if(abs(e.z - e.targetZ) < 0.25){ e.z = e.targetZ; e.entering = false; }
+        continue;
+      }
+
+      if(e.type === 3 && !e.entering){
+        e.mend = (e.mend || 0) - dt;
+        if(e.mend <= 0 && e.shieldHp > 0){
+          e.mend = 2.5;
+          if(e.shieldHp < (e.shieldMax || e.shieldHp)) e.shieldHp = min(e.shieldMax, e.shieldHp + 1);
+          for(const o of enemies){
+            if(o !== e && o.hp < o.maxHp && o.shieldHp <= 0 && hypot(o.x - e.x, o.z - e.z) < 3.5){
+              o.hp = min(o.maxHp, o.hp + 0.65);
+              o.hit = 0.08;
+            }
+          }
+        }
+      }
+
+      // Prism Sniper charging state
+      if(e.sniperCharge > 0){
+        e.sniperCharge -= dt;
+        e.sniperX += (p.x - e.sniperX) * (1 - exp(-dt * 2.6));
+        if(e.sniperCharge <= 0){
+          const spd = min(40, 33 + wave * 0.35);
+          const vx = (e.sniperX - e.x) * spd / max(5, e.z);
+          shots.push({x: e.x, z: e.z - 0.8, v: -spd, vx, color: WHITE, sniper: true});
+          sfxTone(1420, 260, 0.22, 0.09, 'sawtooth');
+        }
+      }
+
+      if(e.diving){
+        e.diveT += dt * 0.56;
+        if(e.diveT < 1){
+          const u = e.diveT, ease = u * u * (3 - 2 * u);
+          e.x = e.diveStartX + (e.diveTargetX - e.diveStartX) * ease + sin(u * PI * 2) * 1.7;
+          e.z = e.diveStartZ * (1 - ease) + 4.6 * ease;
+          const shotU = e.type === 5 ? [0.42, 0.74] : (wave >= 4 ? [0.46, 0.76] : [0.58]);
+          if(e.diveFired < shotU.length && u > shotU[e.diveFired]){
+            e.diveFired++;
+            if(e.type === 5){
+              shots.push({x: e.x, z: e.z - 0.5, v: -9.5, vx: (p.x - e.x) * 0.4, color: LEECH, homing: true, leech: true});
+            } else {
+              const aim = (p.x - e.x) * 16 / max(3, e.z);
+              shots.push({x: e.x, z: e.z - 0.6, v: -17.5, vx: aim - 1.15, color: e.type === 2 ? GOLD : VIOLET});
+              shots.push({x: e.x, z: e.z - 0.6, v: -17.5, vx: aim + 1.15, color: e.type === 2 ? GOLD : VIOLET});
+            }
+            sfxTone(320, 110, 0.18, 0.04, 'square');
+          }
+        } else if(e.diveT < 1.55){
+          const u = (e.diveT - 1) / 0.55, ease = u * u * (3 - 2 * u);
+          const homeX = e.home + offset;
+          e.x = e.diveTargetX + (homeX - e.diveTargetX) * ease;
+          e.z = 4.6 + (e.targetZ - 4.6) * ease;
+        } else {
+          e.diving = false; e.z = e.targetZ;
+        }
+      } else {
+        e.x = e.home + offset;
+        e.targetZ -= step;
+        e.z = e.targetZ;
+      }
+
+      if(!e.diving && e.z < 3.15) e.ram = true;
+      for(const s of shields){
+        if(s.hp && abs(s.x - e.x) < 2.0 && e.z <= 8.0){
+          s.hp = 0; burst(s.x, 7, CYAN, 22); sfxExplosion(0.8);
+        }
+      }
+      if(!e.ram && abs(e.z - rail(p.x)) < 1.15 && abs(e.x - p.x) < 1.25){
+        hurtPlayer();
+        if(e.diving){ e.diving = false; e.z = max(e.z, e.targetZ); }
+      }
+    }
+
+    let front = 99;
+    for(const e of enemies) if(!e.entering && !e.diving && !e.ram) front = min(front, e.z);
+    if(front < 10.2 && breachWarn <= 0){
+      breachWarn = 5.5;
+      triggerBanner('FRONT LINE BREACH', 'KILL THE LEAD SHIPS BEFORE THEY RAM THE RAIL', CORAL, 1.35);
+    }
+    const rammers = enemies.filter(e => e.ram);
+    if(rammers.length){
+      for(const e of rammers){
+        burst(e.x, e.z, CORAL, 16);
+        shatter(e.x, e.z, PINK, 5);
+      }
+      enemies = enemies.filter(e => !e.ram);
+      if(player.dash > 0){
+        popups.push({x: p.x, y: 1.8, z: 2, text: 'RAM DODGED', col: CYAN, life: 0.7, maxLife: 0.7, size: 18});
+        addStyle(10);
+      } else {
+        // A whole row shares one altitude, so the breach costs one hull — not one life per ship.
+        hurtPlayer(true);
+        popups.push({x: p.x, y: 2.2, z: 2.5, text: 'LINE BREACH', col: CORAL, life: 0.9, maxLife: 0.9, size: 22});
+        sfxExplosion(1.1);
+      }
+    }
+
+    const scripted = boss && (boss.beamCharge > 0 || boss.beamActive > 0 || boss.spiralTimer > 0);
+    nextShot -= dt;
+    if(nextShot <= 0 && !scripted){
+      const shooters = enemies.filter(e => !e.entering && !e.diving && e.sniperCharge <= 0 && !e.ram);
+      const volley = min(shooters.length, 1 + floor((wave - 1) / 4) + (riftHeat >= 72 ? 1 : 0));
+      const bag = [...shooters];
+      for(let n = 0; n < volley && bag.length; n++){
+        const e = bag.splice(floor(random() * bag.length), 1)[0];
+        if(e.type === 4){
+          e.sniperCharge = max(0.72, 1.05 - wave * 0.02);
+          e.sniperX = p.x;
+          sfxTone(480, 1180, 0.45, 0.06, 'sine');
+          continue;
+        }
+        const baseSpd = [12.2, 14.2, 13.2, 11.6, 0, 8.6][e.type] || 12.2;
+        const spd = min(24, baseSpd * min(1.7, (wave <= 2 ? 0.9 : 1.02) + max(0, wave - 2) * 0.03 + riftHeat * 0.0018 + (e.ascendant ? 0.12 : 0)));
+        const aim = (p.x - e.x) * spd / max(4.2, e.z);
+        let spreads;
+        if(e.type === 5){
+          shots.push({x: e.x, z: e.z - 0.3, v: -8.8, vx: aim * 0.35, color: LEECH, homing: true, leech: true});
+          sfxTone(240, 90, 0.2, 0.04, 'sine');
+          continue;
+        } else if(e.type === 2){
+          spreads = (wave >= 7 || e.ascendant) ? [aim - 2.3, aim - 1.15, aim, aim + 1.15, aim + 2.3]
+            : wave <= 2 ? [aim * 0.55]
+            : [aim - 1.7, aim, aim + 1.7];
+        } else if(e.type === 3){
+          spreads = [aim - 1.05, aim + 1.05];
+        } else if(e.type === 1 || e.ascendant){
+          spreads = (wave >= 4 || e.ascendant) ? [aim - 0.65, aim + 0.65] : [aim];
+        } else {
+          const lead = wave >= 7 ? 0.85 : wave >= 4 ? 0.4 : 0;
+          spreads = [aim * lead];
+        }
+        const col = e.type === 2 ? GOLD : e.type === 1 ? VIOLET : e.type === 3 ? GREEN : e.ascendant ? GOLD : PINK;
+        for(const vx of spreads){
+          shots.push({x: e.x, z: e.z, v: -spd, vx, color: col});
+        }
+        sfxTone(205, 68, 0.22, 0.032, 'square');
+      }
+      // Occasional front-rank wall so standing still stops working
+      if(!boss && wave >= 6 && random() < 0.28 + min(0.2, riftHeat / 500)){
+        const frontRank = enemies.filter(e => !e.entering && !e.diving && e.z < 22 && (e.type === 0 || e.type === 1));
+        for(const e of frontRank){
+          shots.push({x: e.x, z: e.z, v: -12.5, vx: (p.x - e.x) * 0.35, color: PINK});
+        }
+      }
+      const pressure = 1 + riftHeat / 240;
+      const early = wave <= 2 ? 1.45 : 1;
+      nextShot = max(0.28, (1.08 - min(0.36, (wave - 1) * 0.028) - 0.12 * intensity) * (0.86 + 0.36 * random()) * early / pressure);
+    }
+  }
+
+  // BOSS UPDATE
+  if(boss) updateBoss(dt);
+
+  // Projectiles, Collisions, Reflect & Graze
+  let clearEnemyShots = false;
+  const parryRad = ship.parryRadius * mods.parryRadiusMult;
+
+  function crossedX(x0, z0, x1, z1, planeZ){
+    if((z0 - planeZ) * (z1 - planeZ) > 0) return null;
+    const dz = z1 - z0;
+    const u = abs(dz) < 1e-5 ? 1 : (planeZ - z0) / dz;
+    if(u < 0 || u > 1) return null;
+    return x0 + (x1 - x0) * u;
+  }
+  function nearSegment(x0, z0, x1, z1, tx, tz, rx, rz){
+    const dx = x1 - x0, dz = z1 - z0, len2 = dx * dx + dz * dz;
+    let u = len2 < 1e-6 ? 0 : ((tx - x0) * dx + (tz - z0) * dz) / len2;
+    u = max(0, min(1, u));
+    return abs(x0 + dx * u - tx) <= rx && abs(z0 + dz * u - tz) <= rz;
+  }
+
+  shots = shots.filter(b => {
+    if(b.kind === 'return') guideBolt(b, dt);
+    else if(b.homing){
+      const aimVx = max(-7.5, min(7.5, (p.x - b.x) * 2.8));
+      b.vx += (aimVx - b.vx) * (1 - exp(-dt * 2.6));
+    }
+    const x0 = b.x, z0 = b.z;
+    b.z += b.v * dt;
+    b.x += b.vx * dt;
+
+    if(b.v > 0){
+      // Friendly shot vs Rift Meteors
+      for(let i = meteors.length - 1; i >= 0; i--){
+        const m = meteors[i];
+        if(abs(m.z - b.z) < 1.1 && abs(m.x - b.x) < 1.25){
+          m.hp -= b.dmg; m.hit = 0.14;
+          burst(b.x, b.z, GOLD, 8);
+          if(m.hp <= 0){
+            shatter(m.x, m.z, GOLD, 10); burst(m.x, m.z, CORAL, 20);
+            sfxExplosion(0.95);
+            addScore(300, m.x, m.z, GOLD, true);
+            overdrive = min(100, overdrive + 6 * mods.odGainMult);
+            if(random() < 0.22) spawnPowerup(m.x, m.z);
+            meteors.splice(i, 1);
+          } else {
+            sfxTone(500, 180, 0.1, 0.05);
+          }
+          if(!b.pierce) return false;
+        }
+      }
+
+      // Friendly shot vs UFO
+      if(ufo && abs(ufo.z - b.z) < 1.2 && abs(ufo.x - b.x) < 1.85){
+        ufo.hp -= b.dmg; ufo.hit = 0.16;
+        burst(b.x, b.z, GREEN, 10);
+        if(ufo.hp <= 0){
+          shatter(ufo.x, ufo.z, GREEN, 14); burst(ufo.x, ufo.z, GOLD, 36);
+          sfxExplosion(1.35); shake = max(shake, 6); hitstop = 0.035;
+          registerKill(ufo.x, ufo.z, 750, GREEN, 0);
+          spawnPowerup(ufo.x, ufo.z);
+          ufo = null;
+        } else {
+          sfxTone(760, 260, 0.12, 0.06, 'triangle');
+        }
+        if(!b.pierce) return false;
+      }
+
+      // Friendly shot vs Enemies
+      for(let i = enemies.length - 1; i >= 0; i--){
+        const e = enemies[i];
+        if(abs(e.z - b.z) < 0.98 && abs(e.x - b.x) < 1.18){
+          if(b.hitSet && b.hitSet.has(e)) continue;
+          if(b.pierce){ if(!b.hitSet) b.hitSet = new Set(); b.hitSet.add(e); }
+
+          // Aegis barrier: pierce punches through. A reflect spends itself breaking the barrier.
+          if(e.shieldHp > 0){
+            if(b.pierce){
+              e.shieldHp = 0;
+              burst(e.x, e.z, GREEN, 22);
+              rings.push({x: e.x, y: 0, z: e.z, r: 0.4, maxR: 4.5, life: 0.35, maxLife: 0.35, col: GREEN});
+              popups.push({x: e.x, y: 1.5, z: e.z, text: 'SHIELD BREAK!', col: GREEN, life: 0.85, maxLife: 0.85, size: 19});
+            } else {
+              e.shieldHp = max(0, e.shieldHp - b.dmg); e.hit = 0.14;
+              burst(b.x, b.z, GREEN, 9);
+              sfxTone(820, 420, 0.1, 0.055, 'sine');
+              if(e.shieldHp <= 0){
+                popups.push({x: e.x, y: 1.5, z: e.z, text: 'SHIELD BREAK!', col: GREEN, life: 0.85, maxLife: 0.85, size: 19});
+              }
+              return false;
+            }
+          }
+
+          e.hp -= b.dmg;
+          if(b.kind === 'return'){
+            rings.push({x: e.x, y: 0, z: e.z, r: 0.3, maxR: 3.2, life: 0.3, maxLife: 0.3, col: b.color});
+            for(const other of enemies){
+              if(other !== e && other.shieldHp <= 0 && hypot(other.x - e.x, other.z - e.z) < 2.6){
+                other.hp -= 0.5; other.hit = 0.14;
+              }
+            }
+          }
+
+          if(e.hp > 0){
+            e.hit = 0.14;
+            burst(b.x, b.z, '#fff3bd', 8);
+            sfxTone(640, 210, 0.11, 0.055, 'triangle');
+          } else {
+            const col = ENEMY_COLOR[e.type];
+            enemies.splice(i, 1);
+            burst(e.x, e.z, col, 28); shatter(e.x, e.z, col, 7);
+            sfxExplosion(0.85 + min(2, e.type) * 0.2);
+            shake = max(shake, 2.4 + min(2, e.type) * 1.1);
+            if(e.type >= 2) hitstop = 0.025;
+            registerKill(e.x, e.z, enemyScore(e.type), col, e.type >= 2 ? 0.11 : 0.06);
+          }
+          if(!b.pierce) return false;
+        }
+      }
+
+      // Friendly shot vs Boss
+      if(boss && boss.state !== 'enter' && boss.dying <= 0){
+        for(const w of boss.wings){
+          if(!w.alive) continue;
+          const pos = getBossWingPos(boss, w);
+          if(abs(pos.z - b.z) < 1.75 && abs(pos.x - b.x) < 2.0){
+            w.hp -= b.dmg; w.hit = 0.14;
+            burst(b.x, b.z, GOLD, 8);
+            sfxTone(540, 170, 0.1, 0.055, 'triangle');
+            if(w.hp <= 0){
+              w.alive = false;
+              shatter(pos.x, pos.z, GOLD, 18); burst(pos.x, pos.z, PINK, 48);
+              rings.push({x: pos.x, y: 0, z: pos.z, r: 0.5, maxR: 7.5, life: 0.5, maxLife: 0.5, col: GOLD});
+              sfxExplosion(1.7); shake = 12; hitstop = 0.06; chroma = 0.6;
+              addStyle(35);
+              const lbl = boss.kind === 'sovereign' ? 'PETAL SHATTERED! +1200' : 'WING DESTROYED! +1500';
+              popups.push({x: pos.x, y: 2.2, z: pos.z, text: lbl, col: GOLD, life: 1.4, maxLife: 1.4, size: 25});
+              addScore(boss.kind === 'sovereign' ? 1200 : 1500, undefined, undefined, GOLD, false);
+              spawnPowerup(pos.x, pos.z);
+              if(boss.wings.every(ww => !ww.alive)){
+                boss.exposed = 3.1;
+                triggerBanner('CORE EXPOSED', 'ARMOR SHED — DUMP DAMAGE NOW', GOLD, 1.5);
+                sfxTone(220, 880, 0.35, 0.1, 'triangle');
+              }
+            }
+            if(!b.pierce) return false;
+          }
+        }
+        if(abs(boss.z - b.z) < 2.15 && abs(boss.x - b.x) < 2.35){
+          if(!b.hitSet || !b.hitSet.has(boss)){
+            if(b.pierce){ if(!b.hitSet) b.hitSet = new Set(); b.hitSet.add(boss); }
+            if(damageBossCore(b.dmg, b.x, b.z)) clearEnemyShots = true;
+          }
+          if(!b.pierce) return false;
+        }
+      }
+    } else {
+      const railZ = rail(p.x);
+      const hitRX = b.mine ? 1.25 : b.leech ? 1.05 : 0.92;
+      const hitRZ = b.mine ? 0.95 : b.sniper ? 0.7 : 0.68;
+      // Enemy shot vs Shields — swept so fast bolts can't skip the barrier
+      const shieldX = crossedX(x0, z0, b.x, b.z, 7);
+      if(shieldX !== null){
+        for(const s of shields){
+          if(s.hp && abs(s.x - shieldX) < 2.18){
+            const sd = b.sniper || b.mine ? 2 : 1;
+            s.hp = max(0, s.hp - sd); s.hit = 0.22;
+            burst(b.x, 7, CYAN, s.hp ? 8 : 34);
+            if(!s.hp) rings.push({x: s.x, y: 0, z: 7, r: 0.4, maxR: 4, life: 0.35, maxLife: 0.35, col: CYAN});
+            sfxTone(460, 85, 0.22, 0.055, 'triangle');
+            return false;
+          }
+        }
+      }
+      for(let i = drones.length - 1; i >= 0; i--){
+        const d = drones[i];
+        if(nearSegment(x0, z0, b.x, b.z, d.x, d.z, 0.78, 0.7)){
+          burst(d.x, d.z, VIOLET, 24); shatter(d.x, d.z, VIOLET, 6);
+          sfxExplosion(0.75);
+          popups.push({x: d.x, y: 1.2, z: d.z, text: 'DRONE BLOCK!', col: VIOLET, life: 0.85, maxLife: 0.85, size: 18});
+          drones.splice(i, 1);
+          return false;
+        }
+      }
+      if(p.dash > 0 && nearSegment(x0, z0, b.x, b.z, p.x, railZ, parryRad, parryRad + 0.2)){
+        reflectBolt(b);
+        return true;
+      }
+      if(nearSegment(x0, z0, b.x, b.z, p.x, railZ, hitRX, hitRZ)){
+        if(p.safe <= 0){
+          if(b.leech){
+            const drained = min(overdrive, 18);
+            overdrive -= drained;
+            if(drained > 0) popups.push({x: p.x, y: 2.2, z: railZ + 1, text: 'VOID DRAIN -' + round(drained), col: LEECH, life: 0.8, maxLife: 0.8, size: 18});
+          }
+          hurtPlayer();
+          return false;
+        }
+      } else if(!b.grazed && p.safe <= 0 && nearSegment(x0, z0, b.x, b.z, p.x, railZ, 1.35, 1.02)){
+        b.grazed = true;
+        grazes++;
+        addStyle(6);
+        addHeat(0.7);
+        if(overdriveTimer <= 0) overdrive = min(100, overdrive + 2.6 * mods.odGainMult);
+        addScore(40, (b.x + p.x) * 0.5, railZ + 0.8, CYAN, false);
+        popups.push({x: p.x, y: 1.5, z: railZ + 1.2, text: 'GRAZE', col: CYAN, life: 0.55, maxLife: 0.55, size: 16});
+        burst((b.x + p.x) * 0.5, railZ, CYAN, 5);
+        sfxGraze();
+      }
+    }
+    return b.z < 58 && b.z > -3.5 && abs(b.x) < 23;
+  });
+  if(clearEnemyShots) shots = shots.filter(s => s.v > 0);
+
+  // Sweep any enemies killed by reflect splash damage on the exact same frame
+  for(let i = enemies.length - 1; i >= 0; i--){
+    if(enemies[i].hp <= 0){
+      const e = enemies[i], col = ENEMY_COLOR[e.type];
+      enemies.splice(i, 1);
+      burst(e.x, e.z, col, 20); shatter(e.x, e.z, col, 6);
+      sfxExplosion(0.8);
+      registerKill(e.x, e.z, enemyScore(e.type), col, 0.06);
+    }
+  }
+
+  // Wave Clear -> Sector Jump or Upgrade Draft!
+  if(mode === 'play' && enemies.length === 0 && !boss){
+    if(waveClearTimer <= 0){
+      waveClearTimer = 1.9;
+      sfxPowerup();
+      triggerBanner('SECTOR ' + String(wave).padStart(2, '0') + ' CLEAR', offerMod(wave) ? 'OPENING RIFT MOD BAY' : 'PREPARING NEXT RIFT JUMP', CYAN, 1.8);
+      for(const s of shields) if(s.hp > 0) s.hp = min(s.maxHp, s.hp + 1);
+    } else {
+      waveClearTimer -= dt;
+      if(waveClearTimer <= 0){
+        if(offerMod(wave)){
+          openModDraft();
+        } else {
+          spawnWave(wave + 1);
+        }
+      }
+    }
+  }
+}
+
+function getBossWingPos(b, w){
+  if(b.kind === 'sovereign'){
+    const a = b.phase * 0.95 + w.orbitOff;
+    return {x: b.x + cos(a) * 4.8, z: b.z + sin(a) * 1.9};
+  }
+  return {x: b.x + w.side * 4.15, z: b.z - 0.5};
+}
+
+function damageBossCore(rawDmg, hx, hz){
+  const wingsUp = boss.wings.filter(w => w.alive).length;
+  const total = boss.wings.length || 1;
+  let dmgMult = wingsUp === 0 ? 1.08 : (wingsUp > total * 0.5 ? 0.14 : 0.34);
+  if(boss.exposed > 0) dmgMult = max(dmgMult, 1.22);
+  boss.hp -= rawDmg * dmgMult;
+  boss.hit = 0.13;
+  burst(hx, hz, boss.exposed > 0 ? GOLD : CYAN, 7);
+  if(dmgMult < 0.5){
+    boss.armorPing = (boss.armorPing || 0) - 0.016;
+    if(boss.armorPing <= 0){
+      boss.armorPing = 0.95;
+      popups.push({x: hx, y: 2.1, z: hz, text: 'ARMOR — BREAK THE TURRETS', col: '#9ec4ff', life: 0.7, maxLife: 0.7, size: 16});
+    }
+  }
+  sfxTone(420, 140, 0.09, 0.05, 'triangle');
+  if(overdriveTimer <= 0) overdrive = min(100, overdrive + 0.55 * mods.odGainMult);
+  if(boss.hp <= 0){
+    boss.hp = 0;
+    boss.dying = 1.95;
+    boss.beamActive = 0; boss.beamCharge = 0;
+    hitstop = 0.085; shake = 18; chroma = 0.95; eclipseSurge = 1.0;
+    sfxExplosion(2.2);
+    addStyle(65);
+    const heal = lives < getShip().lives;
+    triggerBanner(boss.name + ' NEUTRALIZED', heal ? '+5000 • HULL RESTORED • MOD BAY' : '+5000 • SHIELDS PATCHED • MOD BAY', GOLD, 2.6);
+    return true;
+  }
+  return false;
+}
+
+function updateBoss(dt){
+  const b = boss;
+  b.phase += dt;
+  b.hit = max(0, b.hit - dt);
+  if(b.exposed > 0) b.exposed = max(0, b.exposed - dt);
+  if(b.armorPing > 0) b.armorPing = max(0, b.armorPing - dt);
+  for(const w of b.wings) w.hit = max(0, w.hit - dt);
+
+  if(b.dying > 0){
+    b.dying -= dt;
+    if(random() < dt * 18){
+      const rx = b.x + (random() - 0.5) * 9.5, rz = b.z + (random() - 0.5) * 3.8;
+      burst(rx, rz, random() > 0.5 ? GOLD : PINK, 18);
+      shatter(rx, rz, random() > 0.5 ? VIOLET : CYAN, 4);
+      sfxExplosion(0.9);
+      shake = max(shake, 8.5);
+    }
+    if(b.dying <= 0){
+      burst(b.x, b.z, GOLD, 95);
+      shatter(b.x, b.z, PINK, 28);
+      rings.push({x: b.x, y: 0, z: b.z, r: 0.8, maxR: 24, life: 0.78, maxLife: 0.78, col: GOLD});
+      rings.push({x: b.x, y: 0, z: b.z, r: 0.5, maxR: 17, life: 0.62, maxLife: 0.62, col: VIOLET});
+      sfxExplosion(2.5);
+      shake = 20; flash = 0.55; flashColor = GOLD;
+      addScore(5000, b.x, b.z, GOLD, false);
+      if(lives < getShip().lives) lives++;
+      else overdrive = min(100, overdrive + 18);
+      for(const s of shields) s.hp = max(s.hp, ceil(s.maxHp * 0.65));
+      // Chain-detonate any surviving boss escorts for a clean dramatic finish
+      for(const e of enemies){
+        burst(e.x, e.z, VIOLET, 24); shatter(e.x, e.z, GOLD, 6);
+      }
+      enemies = [];
+      boss = null;
+      waveClearTimer = 2.1;
+    }
+    return;
+  }
+
+  if(b.state === 'enter'){
+    b.z += (b.targetZ - b.z) * (1 - exp(-dt * 2.2));
+    if(abs(b.z - b.targetZ) < 0.35){ b.z = b.targetZ; b.state = 'fight'; }
+    return;
+  }
+
+  const enraged = b.hp < b.maxHp * 0.5;
+  const targetX = sin(b.phase * (enraged ? 0.95 : 0.65)) * 7.2;
+  if(b.beamCharge <= 0 && b.beamActive <= 0){
+    b.x += (targetX - b.x) * (1 - exp(-dt * 3.4));
+  }
+
+  if(enraged && !b.summoned){
+    b.summoned = true;
+    eclipseSurge = 1.0;
+    const spots = b.kind === 'sovereign' ? [-9.2, -3.4, 3.4, 9.2] : [-8.4, -3.1, 3.1, 8.4];
+    for(const sx of spots){
+      const type = b.kind === 'sovereign' ? (abs(sx) > 6 ? 4 : 5) : (abs(sx) > 6 ? 1 : 0);
+      const hp = type === 5 ? 4 : type === 4 ? 3 : 3;
+      enemies.push({
+        home: sx, x: sx, z: 54, targetZ: 20, type,
+        hp, maxHp: hp, shieldHp: 0, shieldMax: 0, hit: 0, phase: random() * 6,
+        sniperCharge: 0, sniperX: sx, mend: 2, ascendant: false,
+        diving: false, diveT: 0, diveStartX: 0, diveStartZ: 0, diveTargetX: 0, diveFired: 0,
+        entering: true
+      });
+    }
+    popups.push({x: b.x, y: 2.5, z: b.z, text: 'PHASE 2 • ESCORTS DEPLOYED!', col: VIOLET, life: 1.5, maxLife: 1.5, size: 23});
+  }
+
+  // Canyon Ion Beam attack (hull tracks target then locks!)
+  if(b.beamCharge > 0){
+    b.beamCharge -= dt;
+    b.x += (max(-9.5, min(9.5, player.x)) - b.x) * (1 - exp(-dt * 2.6));
+    b.beamX = b.x;
+    if(b.beamCharge <= 0){
+      b.beamActive = 0.95;
+      shake = max(shake, 10);
+      sfxTone(180, 45, 0.9, 0.22, 'sawtooth');
+      sfxNoise(0.9, 0.2, 1200, 0.8, 'bandpass');
+    }
+    return;
+  }
+  if(b.beamActive > 0){
+    b.beamActive -= dt;
+    shake = max(shake, 4.5);
+    if(abs(player.x - b.beamX) < 1.55 && player.safe <= 0) hurtPlayer();
+    for(const s of shields){
+      if(s.hp && abs(s.x - b.beamX) < 2.2 && random() < dt * 8){
+        s.hp = max(0, s.hp - 1); s.hit = 0.2; burst(s.x, 7, GOLD, 6);
+      }
+    }
+    return;
+  }
+
+  // Sovereign Spiral Bullet-Curtain (heaven for Dash-Reflect!)
+  if(b.kind === 'sovereign' && b.spiralTimer > 0){
+    b.spiralTimer -= dt;
+    b.spiralAngle += dt * 7.5;
+    if(random() < dt * (enraged ? 30 : 22)){
+      const vx = sin(b.spiralAngle) * 8.4;
+      shots.push({x: b.x, z: b.z - 1.5, v: -15.2, vx, color: VIOLET});
+      shots.push({x: b.x, z: b.z - 1.5, v: -15.2, vx: -vx, color: CYAN});
+      if(enraged) shots.push({x: b.x, z: b.z - 1.2, v: -12.5, vx: cos(b.spiralAngle) * 5.5, color: PINK});
+    }
+    return;
+  }
+
+  b.fireCd -= dt;
+  if(b.fireCd <= 0){
+    b.attackIdx = (b.attackIdx + 1) % 5;
+    if(b.attackIdx === 3){
+      b.beamX = b.x;
+      b.beamCharge = enraged ? 0.92 : 1.15;
+      b.fireCd = enraged ? 1.15 : 1.55;
+      sfxTone(220, 960, 1.15, 0.11, 'sawtooth');
+    } else if(b.attackIdx === 2 && b.kind === 'sovereign'){
+      b.spiralTimer = enraged ? 2.55 : 2.05;
+      b.fireCd = enraged ? 0.85 : 1.05;
+      sfxTone(680, 240, 0.4, 0.1, 'triangle');
+    } else if(b.attackIdx === 2){
+      for(const mx of [-7.2, -2.4, 2.4, 7.2]){
+        shots.push({x: b.x + mx * 0.25, z: b.z - 1.1, v: -7.4, vx: mx * 0.42, color: CORAL, mine: true});
+      }
+      popups.push({x: b.x, y: 2.3, z: b.z, text: 'RIFT MINES', col: CORAL, life: 0.8, maxLife: 0.8, size: 20});
+      sfxTone(140, 70, 0.3, 0.08, 'sawtooth');
+      b.fireCd = enraged ? 1.05 : 1.35;
+    } else if(b.attackIdx === 4){
+      const gap = max(-8.5, min(8.5, player.x + (random() - 0.5) * 2.2));
+      for(let i = 0; i < 15; i++){
+        const x = -12 + i * (24 / 14);
+        if(abs(x - gap) < 2.55) continue;
+        shots.push({x, z: b.z - 0.6, v: b.kind === 'sovereign' ? -13.4 : -12.2, vx: 0, color: b.kind === 'sovereign' ? VIOLET : PINK});
+      }
+      popups.push({x: gap, y: 1.6, z: 8, text: 'GAP', col: GOLD, life: 0.85, maxLife: 0.85, size: 22});
+      sfxTone(520, 180, 0.28, 0.07, 'square');
+      b.fireCd = enraged ? 1.05 : 1.4;
+    } else if(b.attackIdx === 1){
+      for(const w of b.wings){
+        if(!w.alive) continue;
+        const pos = getBossWingPos(b, w);
+        const aim = (player.x - pos.x) * 16.5 / max(6, pos.z);
+        const spread = b.kind === 'sovereign' ? [-1.35, 0, 1.35] : [-2.1, -0.7, 0.7, 2.1];
+        for(const d of spread){
+          shots.push({x: pos.x, z: pos.z - 1.0, v: -16.8, vx: aim + d, color: GOLD});
+        }
+      }
+      sfxTone(240, 75, 0.26, 0.08, 'square');
+      b.fireCd = enraged ? 0.78 : 1.05;
+    } else {
+      const count = enraged ? 9 : 7;
+      for(let i = 0; i < count; i++){
+        const spread = (i - (count - 1) / 2) * 1.65;
+        shots.push({x: b.x, z: b.z - 1.6, v: -16.2, vx: spread, color: PINK});
+      }
+      sfxTone(190, 58, 0.28, 0.09, 'sawtooth');
+      b.fireCd = enraged ? 0.72 : 1.02;
+    }
+  }
+}
+
+// ===================== 3D RENDERING =====================
+// Eclipse Black Hole with Gravitational Lensing & Accretion Disk
+function drawEclipse(x, T){
+  const hot = overdriveTimer > 0 ? CYAN : boss ? (boss.kind === 'sovereign' ? VIOLET : PINK) : T.accent;
+  const rim = overdriveTimer > 0 ? VIOLET : GOLD;
+  c.save();
+  c.translate(x, 184);
+  c.rotate(-0.155 + 0.035 * sin(time * 0.43));
+  const radius = 71 + beatPulse * 2.4 + (boss ? 8 : 0) + eclipseSurge * 9;
+  glow(0, 0, 195 + eclipseSurge * 90, hot, 0.62 + eclipseSurge * 0.25);
+  glow(0, 0, 118, rim, 0.92);
+
+  function arc(r, h, start, end, col, w){
+    c.beginPath(); c.ellipse(0, 0, r, h, 0, start, end);
+    c.strokeStyle = col; c.lineWidth = w; c.stroke();
+  }
+  function disk(front){
+    const a = front ? 0 : PI;
+    for(let i = 0; i < 40; i++){
+      const r = radius + 10 + i * 3.25;
+      const h = r * 0.145;
+      arc(r, h, a, a + PI, i < 12 ? rim + '68' : hot + '31', 2);
+      const angle = (i * 1.72 + time * (overdriveTimer > 0 || eclipseSurge > 0.2 ? 5.2 : 1.7) * 190 / r) % (2 * PI);
+      for(let j = 0; j < 2; j++){
+        const u = (angle + j * PI) % (2 * PI);
+        if((u < PI) !== front) continue;
+        arc(r, h, u, min(u + 0.16 + 0.26 * abs(sin(i)), a + PI), i % 4 ? rim + 'bb' : WHITE, 1.3);
+      }
+    }
+  }
+
+  disk(false);
+  // Gravitational lensing ripple ring on Surge / Overdrive
+  if(eclipseSurge > 0.02 || overdriveTimer > 0){
+    const lr = radius + 24 + (1 - eclipseSurge) * 110;
+    arc(lr, lr, 0, PI * 2, hot + '66', 2.5);
+  }
+  for(let i = 0; i < 52; i++){
+    const a = i * 2.4 + time * (0.3 + i % 5 * 0.09);
+    const r = radius + 3 + 14 * (0.5 + 0.5 * sin(4 * a + time + i));
+    arc(r, r, a, a + 0.4, i % 2 ? hot + '80' : rim + '90', 1.6);
+  }
+  c.beginPath(); c.arc(0, 0, radius, 0, PI * 2); c.fillStyle = '#040312'; c.fill();
+  arc(radius, radius, 0, PI * 2, rim, 5);
+  arc(radius - 1, radius - 1, 0, PI * 2, WHITE, 2);
+  arc(radius - 6, radius - 6, 0, PI * 2, hot + '88', 1);
+  glow(-radius, 0, 48, rim, 0.9); glow(radius, 0, 48, rim, 0.9);
+  disk(true);
+  for(let i = 0; i < 25; i++){
+    const a = i * 2.4 + time * (0.24 + i % 4 * 0.065), r = 178 + 66 * sin(i * 17);
+    const px = r * cos(a), py = r * 0.29 * sin(a);
+    if(py < 0 && abs(px) < radius) continue;
+    const w = 2 + 4 * abs(sin(i * 8));
+    poly([[px - w, py], [px, py - w], [px + w, py - 1], [px + w * 0.4, py + w]], '#1a1033');
+    line([[px - w, py], [px, py - w], [px + w, py - 1]], rim, 1);
+  }
+  c.restore();
+}
+
+function drawFins(){
+  const p = player, z = rail(p.x), ship = getShip();
+  // Diegetic ground readiness ring under ship (Dash & Singularity Well!)
+  if(mode === 'play'){
+    const [gx, gy] = project(p.x, -1.16, z);
+    const dReady = p.dashCd <= 0, wReady = p.wellCd <= 0;
+    c.save();
+    c.globalAlpha = 0.55;
+    c.beginPath(); c.ellipse(gx, gy, 72, 16, 0, PI * 0.15, PI * 0.85);
+    c.strokeStyle = dReady ? CYAN : '#2d4066'; c.lineWidth = dReady ? 3 : 2; c.stroke();
+    c.beginPath(); c.ellipse(gx, gy, 84, 20, 0, PI * 1.15, PI * 1.85);
+    c.strokeStyle = wReady ? VIOLET : '#2a204d'; c.lineWidth = wReady ? 3 : 2; c.stroke();
+    c.restore();
+  }
+
+  if(p.dash > 0 || p.counter > 0){
+    const [x, y] = project(p.x, 0, z), col = p.counter > 0 ? GREEN : ship.col;
+    glow(x, y, 122, col, 0.4);
+    for(let i = 0; i < 6; i++){
+      const a = time * 13 + i * PI / 3;
+      c.beginPath(); c.ellipse(x, y, 98, 56, 0, a, a + 0.88);
+      c.strokeStyle = col; c.lineWidth = 3.2; c.stroke();
+    }
+  }
+  const odMax = odMaxDuration();
+  const open = min(1, overdriveTimer * 3, (odMax - overdriveTimer) * 4);
+  if(open <= 0) return;
+  for(const side of [-1, 1]){
+    const pt = (u, h, d) => project(p.x + side * u * open, h * open, z + d);
+    for(let i = 0; i < 3; i++){
+      const tip = pt(3.35 - i * 0.52, 1.35 - i * 0.54 + 0.12 * sin(time * 9 + i), 0.8 - i * 0.63);
+      const root = pt(0.48, 0.02, -0.88), knee = pt(1.6 - i * 0.22, 0.44 - i * 0.32, -0.1);
+      poly([root, knee, tip, pt(1.45 - i * 0.22, 0.06 - i * 0.28, -0.94)], i % 2 ? '#ff458aaa' : '#ff9f37cc');
+      line([root, knee, tip], GOLD, 4); line([root, knee, tip], WHITE, 1.6);
+      glow(...tip, 33, GOLD, 0.8);
+      line([tip, [tip[0], tip[1] + 24 + 12 * sin(i + time * 22)]], GOLD + '90', 2);
+    }
+  }
+}
+
+function drawDynamicEnvironment(){
+  const T = SECTORS[currentThemeIdx % SECTORS.length];
+
+  for(const s of stars){
+    const a = 0.35 + 0.65 * (0.5 + 0.5 * sin(time * s.speed + s.phase));
+    c.fillStyle = `rgba(255,250,255,${(a * 0.85).toFixed(2)})`;
+    c.fillRect(s.x - camX * 4, s.y, s.size, s.size);
+  }
+  for(const s of shootingStars){
+    const a = s.life / s.maxLife;
+    c.save(); c.globalAlpha = a;
+    line([[s.x, s.y], [s.x - s.vx * 0.08, s.y - s.vy * 0.08]], '#fff8d6', 2);
+    glow(s.x, s.y, 12, CYAN, a * 0.8);
+    c.restore();
+  }
+  // Distant canyon storm lightning!
+  for(const lb of lightningBolts){
+    const a = lb.life / lb.maxLife;
+    c.save(); c.globalAlpha = a;
+    line(lb.pts, lb.col, 4); line(lb.pts, WHITE, 1.5);
+    c.restore();
+  }
+
+  const sunX = 800 - camX * 6;
+  glow(sunX, 198, 220 + beatPulse * 48, T.sunGlow, 0.22 + beatPulse * 0.14);
+  drawEclipse(sunX, T);
+
+  // Live 3D canyon floor grid & runway boundaries
+  for(let x = -48; x <= 48; x += 2){
+    beam([x, -1.3, 72], [x, -1.3, -5], x % 4 ? T.gridCol + '30' : T.gridCol + '58', 1.35);
+  }
+  for(let side of [-1, 1]){
+    for(let x of [14, 14.3, 18, 24]){
+      beam([side * x, -1.2, 75], [side * x, -1.2, -5], T.runwayCol + '98', 2);
+    }
+  }
+
+  const scrollSpd = overdriveTimer > 0 ? 19 : waveClearTimer > 0 ? 24 : boss ? 11.5 : 7.8;
+  const zOffset = (time * scrollSpd) % 2;
+  for(let z = 68 - zOffset; z > -4; z -= 2){
+    const alpha = min(0.45, max(0.05, (1 - z / 74) * (0.28 + beatPulse * 0.14)));
+    beam([-50, -1.3, z], [50, -1.3, z], T.gridCol + round(alpha * 255).toString(16).padStart(2, '0'), 1.5);
+  }
+
+  // Hyper-warp speed lines during Overdrive or Sector Jump
+  if(overdriveTimer > 0 || waveClearTimer > 0){
+    const intensity = overdriveTimer > 0 ? 0.68 : 0.82;
+    const col = overdriveTimer > 0 ? getShip().col : GOLD;
+    c.save(); c.globalCompositeOperation = 'lighter';
+    for(let i = 0; i < 26; i++){
+      const ang = (i / 26) * PI * 2 + sin(i * 1.7) * 0.15;
+      const cycle = (time * 3.4 + i * 0.37) % 1;
+      const r0 = 118 + cycle * 740, r1 = r0 + 55 + cycle * 115;
+      c.globalAlpha = intensity * (1 - abs(cycle - 0.5) * 1.6);
+      line([[800 + cos(ang) * r0, 296 + sin(ang) * r0 * 0.6], [800 + cos(ang) * r1, 296 + sin(ang) * r1 * 0.6]], i % 3 ? col : PINK, 2.2);
+    }
+    c.restore();
+  }
+
+  // Runway chevrons
+  const chevOff = (time * scrollSpd * 0.9) % 3;
+  for(let side of [-1, 1]){
+    for(let z = 63 - chevOff; z > -1; z -= 3){
+      beam([side * 14.8, -1.2, z], [side * 15.6, -1.2, z], overdriveTimer > 0 ? CYAN : GOLD, 3);
+    }
+  }
+
+  for(const em of embers){
+    const p = project(em.x + sin(time * 2 + em.phase) * 0.5, em.y, em.z);
+    glow(p[0], p[1], max(3, scale(em.z) * 0.32), T.vein, 0.45);
+  }
+
+  // Curved Maglev Track
+  for(let i = -80; i < 80; i += 2){
+    let x = i / 5, n = x + 0.4, z = rail(x), q = rail(n);
+    face([[x, -0.86, z + 0.55], [n, -0.86, q + 0.55], [n, -1.25, q - 0.68], [x, -1.25, z - 0.68]], i % 4 ? '#384665' : '#8296ad');
+    face([[x, -1.25, z - 0.68], [n, -1.25, q - 0.68], [n, -1.7, q - 0.68], [x, -1.7, z - 0.68]], '#11142b');
+    const railGlow = overdriveTimer > 0 ? '#ff38aa' : '#00caff';
+    const railCore = overdriveTimer > 0 ? '#ffd8f5' : getShip().col;
+    for(let off of [-0.57, 0.53]){
+      beam([x, -1.1, z + off], [n, -1.1, q + off], railGlow + '42', 12);
+      beam([x, -1.1, z + off], [n, -1.1, q + off], railCore, 3);
+    }
+  }
+}
+
+function drawWell(w){
+  const k = scale(w.z), pos = project(w.x, 0.25, w.z);
+  if(w.state === 'travel'){
+    glow(pos[0], pos[1], k * 1.4, VIOLET, 0.9);
+    c.fillStyle = '#060314'; c.beginPath(); c.arc(pos[0], pos[1], max(6, k * 0.42), 0, PI * 2); c.fill();
+    c.strokeStyle = CYAN; c.lineWidth = 2.5; c.stroke();
+    return;
+  }
+  const lifeRatio = max(0, w.life / w.maxLife);
+  const pulse = 1 + 0.14 * sin(time * 22);
+  glow(pos[0], pos[1], k * w.radius * 0.65, VIOLET, 0.55);
+  glow(pos[0], pos[1], k * 1.7 * pulse, CYAN, 0.85);
+  // Swirling accretion rings
+  for(let i = 0; i < 4; i++){
+    const r = k * (0.9 + i * 0.72 * lifeRatio);
+    const a = time * (5 + i * 2) + i * 1.5;
+    c.save();
+    c.strokeStyle = i % 2 ? VIOLET : CYAN;
+    c.lineWidth = max(1.5, 3 - i * 0.5);
+    c.globalAlpha = 0.75;
+    c.beginPath(); c.ellipse(pos[0], pos[1], r, r * 0.36, 0.25 * sin(time * 2 + i), a, a + PI * 1.35); c.stroke();
+    c.restore();
+  }
+  // Event horizon core
+  c.fillStyle = '#03020d';
+  c.beginPath(); c.arc(pos[0], pos[1], max(8, k * 0.68 * pulse), 0, PI * 2); c.fill();
+  c.strokeStyle = lifeRatio < 0.25 ? GOLD : WHITE; c.lineWidth = 2.5; c.stroke();
+}
+
+function drawMeteor(m){
+  const k = scale(m.z), pos = project(m.x, 0.2, m.z);
+  glow(pos[0], pos[1], k * 1.45, CORAL, 0.6);
+  c.save();
+  c.translate(pos[0], pos[1]); c.rotate(m.rot);
+  const r = max(8, k * 0.85);
+  poly([[-r, -r * 0.3], [-r * 0.2, -r], [r * 0.85, -r * 0.55], [r, r * 0.45], [r * 0.1, r * 0.95], [-r * 0.85, r * 0.5]], '#3a1d30');
+  poly([[-r * 0.2, -r], [r * 0.85, -r * 0.55], [0, 0]], '#7a3345');
+  line([[-r, -r * 0.3], [-r * 0.2, -r], [r * 0.85, -r * 0.55], [r, r * 0.45], [r * 0.1, r * 0.95], [-r * 0.85, r * 0.5], [-r, -r * 0.3]], GOLD, 2);
+  c.restore();
+  if(m.hit) glow(pos[0], pos[1], k * 1.6, WHITE, m.hit * 6);
+}
+
+function drawShip(e, hero = false, ghostAlpha = 0){
+  const x = e.x, z = hero ? (e.z !== undefined ? e.z : rail(x)) : e.z;
+  const shipCfg = getShip();
+  const t = hero ? 3 : e.type, k = scale(z);
+  const y = hero ? 0.08 * sin(time * 3.5) : 0.1 * sin(time * 3 + (e.phase || 0)) + (e.diving ? 0.55 * sin(e.diveT * PI) : 0);
+  const bank = hero ? (-player.v * 0.018 + (e.roll || 0)) : (e.diving ? sin(e.diveT * PI * 2) * 0.65 : 0.11 * sin(time * 2 + e.phase));
+  const hue = hero ? (overdriveTimer > 0 ? GOLD : shipCfg.col) : ENEMY_COLOR[t];
+  const s = hero ? (shipCfg.id === 'titan' ? 1.36 : shipCfg.id === 'phantom' ? 1.18 : 1.24) : 1;
+  const zBack = hero ? -(player.recoil || 0) * 0.25 : 0;
+
+  const p = (a, b, d) => project(
+    x + s * (a * cos(bank) - b * sin(bank)),
+    y + s * (b * cos(bank) + a * sin(bank)),
+    z + zBack + (hero ? 1 : -1) * s * d
+  );
+  const f = (color, ...pts) => poly(pts.map(v => p(...v)), color);
+  const l = (color, w, ...pts) => line(pts.map(v => p(...v)), color, max(1, k * w));
+
+  if(ghostAlpha > 0){
+    c.save(); c.globalAlpha = ghostAlpha;
+    for(let sign of [-1, 1]){
+      const v = (a, b, d) => [a * sign, b, d];
+      f(shipCfg.col + '55', v(0.17, 0, 0.78), v(1.3, -0.04, -1.08), v(0.88, -0.13, -0.83), v(0.22, -0.07, -0.69));
+      l(shipCfg.col, 0.07, v(0.17, 0, 0.78), v(1.3, -0.04, -1.08), v(0.88, -0.13, -0.83));
+    }
+    c.restore();
+    return;
+  }
+
+  // Ground shadow + subtle neon floor reflection!
+  const [sx, sy] = project(x, -1.22, z);
+  c.fillStyle = '#05082088';
+  c.beginPath(); c.ellipse(sx, sy, k * s * 1.18, k * 0.22, 0, 0, 2 * PI); c.fill();
+  glow(sx, sy + 6, k * 1.1, hue, hero ? 0.28 : 0.14);
+  glow(...p(0, 0, 0), k * 1.75, hue, overdriveTimer > 0 && hero ? 0.45 : 0.24);
+
+  // Prism Sniper warning laser sightline!
+  if(!hero && e.sniperCharge > 0){
+    const pulse = 0.5 + 0.5 * sin(time * 42);
+    c.save(); c.globalAlpha = 0.55 + pulse * 0.45;
+    beam([e.x, 0.1, e.z - 0.6], [e.sniperX, 0, -1], PINK, 2.5);
+    beam([e.x, 0.1, e.z - 0.6], [e.sniperX, 0, -1], WHITE, 1);
+    c.restore();
+    glow(...p(0, 0.1, 0.9), k * (1.1 + (1.15 - e.sniperCharge) * 1.8), PINK, 0.95);
+  }
+
+  // Dive-bomber lock-on warning ring
+  if(!hero && e.diving){
+    const cPos = p(0, 0, 0);
+    c.save(); c.strokeStyle = VIOLET; c.lineWidth = 2;
+    c.beginPath(); c.arc(cPos[0], cPos[1], k * 1.35 + sin(time * 24) * 4, 0, PI * 2); c.stroke();
+    c.restore();
+  }
+
+  // Distinct Hero Wing Silhouettes per selected fighter!
+  const heroTip = shipCfg.id === 'phantom' ? [1.45, 0.22, 0.52] : shipCfg.id === 'titan' ? [1.38, -0.02, -0.45] : [1.3, -0.04, -1.08];
+
+  for(let sign of [-1, 1]){
+    const v = (a, b, d) => [a * sign, b, d];
+    const root = v(0.17, 0, 0.78), back = v(0.22, -0.07, -0.69);
+    const tip = hero ? v(...heroTip) : [v(1.22, 0.17, -0.51), v(1.12, 0.55, 0.75), v(1.32, 0, 0.18), v(1.18, 0.28, 0.55), v(1.42, 0.08, 0.92), v(1.02, 0.68, 0.22)][t];
+    const ridge = v(0.73, 0.25, t === 1 ? -0.33 : 0.02), edge = v(0.88, -0.13, -0.83);
+
+    if(hero){
+      const flameLen = (overdriveTimer > 0 ? 2.4 : player.dash > 0 ? 2.65 : 1.68) + 0.22 * sin(time * 48);
+      const ex = p(...v(0.54, 0, -0.83)), end = p(...v(0.54, 0, -flameLen));
+      glow(...ex, overdriveTimer > 0 ? 50 : 36, hue, 0.78);
+      poly([[ex[0] - 9, ex[1]], end, [ex[0] + 9, ex[1]]], hue);
+      line([ex, end], WHITE, 3.2);
+    }
+
+    const bodyDark = hero ? (shipCfg.id === 'titan' ? '#6e493e' : shipCfg.id === 'phantom' ? '#254a4d' : '#54759c') : '#31234f';
+    const bodyHi   = hero ? (shipCfg.id === 'titan' ? '#ffe0c4' : shipCfg.id === 'phantom' ? '#c8fff0' : '#d7efff') : '#766997';
+    f(bodyDark, root, tip, edge, back);
+    f(bodyHi, root, tip, ridge);
+    f(hero ? '#394666' : '#251837', back, ridge, tip, edge);
+    f(hero ? '#6680a0' : '#453960', root, ridge, back);
+    l(hue, 0.06, root, tip, edge);
+
+    if(t === 2){
+      f('#e48346', tip, v(1.03, 0.5, -0.6), ridge, v(0.55, 0.54, -0.6));
+      l(GOLD, 0.09, tip, v(1.03, 0.5, -0.6), v(0.55, 0.54, -0.6));
+    }
+    if(t === 1 || t === 4) l(hue, 0.09, tip, v(0.9, -0.08, 0.98), v(0.65, -0.24, 0.56));
+    if(hero){
+      f('#1c304c', v(0.37, 0.14, -0.83), v(0.53, 0.32, 0.34), v(0.71, 0.09, -0.83));
+      l(hue, 0.064, v(0.37, 0.09, -0.83), v(0.71, 0.09, -0.83));
+      l('#edfaff', 0.058, v(0.86, 0.1, -0.52), v(0.86, 0.1, 0.43));
+      if(weapon !== 'standard' || overdriveTimer > 0){
+        const podCol = overdriveTimer > 0 ? GOLD : weapon === 'railgun' ? GOLD : PINK;
+        glow(...p(...v(0.86, 0.1, 0.52)), k * 0.45, podCol, 0.9);
+      }
+    }
+    glow(...p(...tip), k * 0.44, hue, 0.65);
+  }
+
+  const nose = [0, -0.09, hero ? 1.56 : 0.98], top = [0, 0.53, -0.15], tail = [0, 0.02, -0.88];
+  for(let sign of [-1, 1]){
+    let side = [sign * 0.48, 0, 0.02];
+    f(hero ? '#acc5dd' : '#262039', nose, side, tail);
+    f(hero ? (sign < 0 ? '#f0fcff' : '#729bca') : (sign < 0 ? '#9288ab' : '#504664'), nose, side, top);
+    f(hero ? '#394566' : '#393156', side, tail, top);
+    l(hero ? '#dbfaff' : hue, 0.035, nose, side, tail);
+  }
+
+  if(hero){
+    f('#032043', [0, 0.21, 0.88], [-0.24, 0.32, -0.18], [0, 0.18, -0.55], [0.24, 0.32, -0.18]);
+    f(overdriveTimer > 0 ? '#ff9f43' : shipCfg.col, [0, 0.21, 0.88], [-0.24, 0.32, -0.18], [0, 0.46, -0.1]);
+    l(hue, 0.05, [-0.24, 0.32, -0.18], [0, 0.18, -0.55], [0.24, 0.32, -0.18]);
+    if(player.recoil > 0.4) glow(...p(0, 0, 1.55), k * 0.95, hue, player.recoil * 0.9);
+  } else {
+    f('#100d26', [-0.55, 0.23, 0.32], [0, 0.43, 0.37], [0.55, 0.23, 0.32], [0, -0.16, 0.94]);
+    glow(...p(0, 0.14, 0.57), k * 0.6, hue, 0.95);
+    l(hue, 0.16, [-0.38, 0.23, 0.43], [0, 0.16, 0.59], [0.38, 0.23, 0.43]);
+    l('#fffce2', 0.058, [-0.28, 0.21, 0.49], [0, 0.16, 0.59], [0.28, 0.21, 0.49]);
+
+    // Aegis Weaver front hex barrier!
+    if(e.shieldHp > 0){
+      const bp = p(0, 0.15, 1.05);
+      c.save(); c.strokeStyle = GREEN; c.lineWidth = 3; c.globalAlpha = 0.85;
+      c.beginPath(); c.arc(bp[0], bp[1], k * 1.15, PI * 0.12, PI * 0.88); c.stroke();
+      glow(bp[0], bp[1], k * 1.3, GREEN, 0.35);
+      c.restore();
+    }
+    if(e.hit) glow(...p(0, 0, 0), k * 1.55, WHITE, e.hit * 7);
+    if(e.hp < e.maxHp){
+      const ratio = max(0, e.hp / e.maxHp);
+      rect(sx - 16, sy - k * 2.15, 32, 4, '#120b24cc');
+      rect(sx - 16, sy - k * 2.15, 32 * ratio, 4, hue);
+    }
+    if(t === 5){
+      const orb = p(0, 0.85, 0.15);
+      glow(orb[0], orb[1], k * 0.9, LEECH, 0.85);
+      c.fillStyle = '#2a0838';
+      c.beginPath(); c.arc(orb[0], orb[1], max(4, k * 0.28), 0, PI * 2); c.fill();
+      c.strokeStyle = LEECH; c.lineWidth = 2; c.stroke();
+    }
+    if(e.ascendant){
+      const cPos = p(0, 0.2, 0);
+      c.save();
+      c.strokeStyle = GOLD; c.lineWidth = 2; c.globalAlpha = 0.8;
+      c.beginPath(); c.arc(cPos[0], cPos[1], k * 1.55 + sin(time * 8) * 2, 0, PI * 2); c.stroke();
+      c.restore();
+    }
+  }
+}
+
+function drawDrone(d){
+  const y = 0.22 + 0.16 * sin(d.phase), k = scale(d.z);
+  const p = (a, b, dz) => project(d.x + a, y + b, d.z + dz);
+  glow(...p(0, 0, 0), k * 0.85, VIOLET, 0.5);
+  poly([p(0, 0, 0.65), p(-0.48, 0.1, -0.2), p(0, 0.28, -0.1), p(0.48, 0.1, -0.2)], '#3a2268');
+  poly([p(0, 0, 0.65), p(-0.48, 0.1, -0.2), p(0, 0.28, -0.1)], '#b48eff');
+  line([p(0, 0, 0.65), p(-0.48, 0.1, -0.2), p(0, -0.1, -0.45), p(0.48, 0.1, -0.2), p(0, 0, 0.65)], CYAN, max(1.5, k * 0.05));
+}
+
+function drawUfo(u){
+  const k = scale(u.z), y = 0.75 + 0.2 * sin(u.phase);
+  const p = (a, b, dz = 0) => project(u.x + a, y + b, u.z + dz);
+  glow(...p(0, 0, 0), k * 2.6, GREEN, 0.5);
+  poly([p(-1.85, 0, 0), p(-0.9, 0.55, 0), p(0.9, 0.55, 0), p(1.85, 0, 0), p(0.9, -0.35, 0), p(-0.9, -0.35, 0)], '#15383c');
+  poly([p(-0.9, 0.55, 0), p(0, 0.92, 0), p(0.9, 0.55, 0)], GREEN);
+  line([p(-1.85, 0, 0), p(-0.9, 0.55, 0), p(0.9, 0.55, 0), p(1.85, 0, 0)], '#b8ffde', max(2, k * 0.08));
+  for(let i = -2; i <= 2; i++){
+    const lx = i * 0.62;
+    const col = ((floor(time * 10) + i + 4) % 2 === 0) ? GOLD : CYAN;
+    glow(...p(lx, 0.05, 0), k * 0.36, col, 0.95);
+  }
+  if(u.hit) glow(...p(0, 0, 0), k * 2.1, WHITE, u.hit * 6);
+}
+
+function drawBoss(b){
+  const k = scale(b.z);
+  const y = 0.55 + 0.22 * sin(b.phase * 2.2);
+  const p = (a, bY, d) => project(b.x + a, y + bY, b.z + d);
+  const f = (col, ...pts) => poly(pts.map(v => p(...v)), col);
+  const l = (col, w, ...pts) => line(pts.map(v => p(...v)), col, max(1.5, k * w));
+
+  const [sx, sy] = project(b.x, -1.22, b.z);
+  c.fillStyle = '#030516a0';
+  c.beginPath(); c.ellipse(sx, sy, k * 6.4, k * 1.15, 0, 0, PI * 2); c.fill();
+
+  // Ion Beam Warning Telegraph / Blistering Active Beam
+  if(b.beamCharge > 0 || b.beamActive > 0){
+    const bx = b.beamX;
+    if(b.beamCharge > 0){
+      const pulse = 0.5 + 0.5 * sin(time * 36);
+      c.save(); c.globalAlpha = 0.22 + pulse * 0.28;
+      face([[bx - 1.45, -1.1, b.z], [bx + 1.45, -1.1, b.z], [bx + 1.45, -1.1, -1], [bx - 1.45, -1.1, -1]], PINK);
+      c.globalAlpha = 0.9;
+      beam([bx - 1.45, -1.0, b.z], [bx - 1.45, -1.0, -1], GOLD, 3);
+      beam([bx + 1.45, -1.0, b.z], [bx + 1.45, -1.0, -1], GOLD, 3);
+      beam([bx, 0, b.z], [bx, 0, -1], WHITE, 2);
+      c.restore();
+      glow(...p(0, 0, -1.5), k * (2.5 + (1.25 - b.beamCharge) * 3), GOLD, 0.9);
+    } else {
+      c.save(); c.globalCompositeOperation = 'lighter';
+      face([[bx - 1.65, -0.4, b.z], [bx + 1.65, -0.4, b.z], [bx + 1.65, -0.4, -1.5], [bx - 1.65, -0.4, -1.5]], '#ff245b99');
+      face([[bx - 0.85, -0.2, b.z], [bx + 0.85, -0.2, b.z], [bx + 0.85, -0.2, -1.5], [bx - 0.85, -0.2, -1.5]], '#ffcf66dd');
+      face([[bx - 0.35, 0, b.z], [bx + 0.35, 0, b.z], [bx + 0.35, 0, -1.5], [bx - 0.35, 0, -1.5]], WHITE);
+      c.restore();
+      glow(...project(bx, 0, 2), 98, GOLD, 0.85);
+    }
+  }
+
+  if(b.kind === 'sovereign'){
+    // BOSS 2 — THE ECLIPSE SOVEREIGN: Rotating Orbital Halo & 4 Destructible Shield Petals!
+    const center = p(0, 0.5, 0);
+    c.save();
+    c.strokeStyle = VIOLET + 'aa'; c.lineWidth = 4;
+    c.beginPath(); c.ellipse(center[0], center[1], k * 5.1, k * 1.9, 0.1 * sin(b.phase), 0, PI * 2); c.stroke();
+    c.strokeStyle = CYAN + '88'; c.lineWidth = 2;
+    c.beginPath(); c.ellipse(center[0], center[1], k * 3.8, k * 1.4, -0.1 * sin(b.phase), 0, PI * 2); c.stroke();
+    c.restore();
+
+    for(const w of b.wings){
+      if(!w.alive) continue;
+      const wp3 = getBossWingPos(b, w);
+      const wk = scale(wp3.z);
+      const q = (dx, dy) => project(wp3.x + dx, y + 0.5 + dy, wp3.z);
+      glow(...q(0, 0), wk * 1.7, VIOLET, 0.7);
+      poly([q(0, 1.3), q(-1.35, 0), q(0, -1.1), q(1.35, 0)], '#2a1554');
+      poly([q(0, 1.3), q(-1.35, 0), q(0, 0.15)], '#7f44ba');
+      line([q(0, 1.3), q(-1.35, 0), q(0, -1.1), q(1.35, 0), q(0, 1.3)], CYAN, 2.5);
+      if(w.hit) glow(...q(0, 0), wk * 2.1, WHITE, w.hit * 6);
+      const hpPos = q(0, 1.65);
+      rect(hpPos[0] - 20, hpPos[1], 40, 4, '#120b24cc');
+      rect(hpPos[0] - 20, hpPos[1], 40 * max(0, w.hp / w.maxHp), 4, CYAN);
+    }
+
+    // Sovereign Central Singularity Core
+    f('#140a2b', [-2.0, 0.3, 1.2], [0, 2.2, 0.2], [2.0, 0.3, 1.2], [1.8, -0.9, -1.2], [0, -1.4, -1.8], [-1.8, -0.9, -1.2]);
+    l(VIOLET, 0.12, [-2.0, 0.3, 1.2], [0, 2.2, 0.2], [2.0, 0.3, 1.2]);
+    const cPos = p(0, 0.4, -1.1);
+    glow(...cPos, k * 2.9, VIOLET, 0.9);
+    c.fillStyle = '#050214'; c.beginPath(); c.arc(cPos[0], cPos[1], k * 1.1, 0, PI * 2); c.fill();
+    c.strokeStyle = b.exposed > 0 ? GOLD : b.hp < b.maxHp * 0.5 ? '#ffd27a' : CYAN; c.lineWidth = b.exposed > 0 ? 6 : 4; c.stroke();
+    if(b.hit) glow(...cPos, k * 3.1, WHITE, b.hit * 6.5);
+    return;
+  }
+
+  // BOSS 1 — THE RIFT LEVIATHAN
+  for(const w of b.wings){
+    const s = w.side;
+    if(!w.alive){
+      f('#1a1026', [s * 2.0, 0.2, 0.5], [s * 3.1, -0.1, -0.2], [s * 2.6, -0.4, -1.2], [s * 1.9, -0.2, -1.0]);
+      if(random() < 0.25) glow(...p(s * 2.7, 0, -0.4), k * 0.7, GOLD, 0.6);
+      continue;
+    }
+    const v = (a, bY, d) => [a * s, bY, d];
+    f('#2b1742', v(1.9, 0.1, 1.4), v(5.8, 0.4, 0.2), v(5.2, -0.4, -2.0), v(2.1, -0.3, -1.4));
+    f('#5b327a', v(1.9, 0.1, 1.4), v(5.8, 0.4, 0.2), v(3.9, 1.25, -0.5));
+    f('#1d1030', v(3.9, 1.25, -0.5), v(5.8, 0.4, 0.2), v(5.2, -0.4, -2.0), v(2.1, -0.3, -1.4));
+    f('#d96e3a', v(3.6, 0.2, -1.2), v(4.8, 0.1, -1.8), v(4.4, -0.35, -2.3), v(3.4, -0.2, -1.8));
+    l(GOLD, 0.11, v(1.9, 0.1, 1.4), v(5.8, 0.4, 0.2), v(5.2, -0.4, -2.0));
+    l(PINK, 0.09, v(3.9, 1.25, -0.5), v(4.2, -0.1, -2.1));
+    glow(...p(s * 4.2, -0.1, -1.9), k * 0.9, GOLD, 0.8);
+    if(w.hit) glow(...p(s * 4.0, 0.2, -0.5), k * 2.2, WHITE, w.hit * 6);
+    const wp = p(s * 4.0, 1.55, -0.2);
+    rect(wp[0] - 24, wp[1], 48, 5, '#120b24cc');
+    rect(wp[0] - 24, wp[1], 48 * max(0, w.hp / w.maxHp), 5, GOLD);
+  }
+
+  f('#201336', [-2.2, 0.2, 1.8], [0, 0.7, 2.4], [2.2, 0.2, 1.8], [2.4, -0.3, -1.6], [0, -0.5, -2.6], [-2.4, -0.3, -1.6]);
+  f('#65438a', [-2.2, 0.2, 1.8], [0, 1.85, 0.3], [0, 0.7, 2.4]);
+  f('#422963', [2.2, 0.2, 1.8], [0, 1.85, 0.3], [0, 0.7, 2.4]);
+  f('#311c4f', [-2.2, 0.2, 1.8], [-2.4, -0.3, -1.6], [0, 1.85, 0.3]);
+  f('#24143d', [2.2, 0.2, 1.8], [2.4, -0.3, -1.6], [0, 1.85, 0.3]);
+  l(PINK, 0.11, [-2.2, 0.2, 1.8], [0, 1.85, 0.3], [2.2, 0.2, 1.8]);
+  l(CYAN, 0.08, [-2.4, -0.3, -1.6], [0, -0.5, -2.6], [2.4, -0.3, -1.6]);
+
+  const corePos = p(0, 0.25, -1.55);
+  const corePulse = 1 + 0.22 * sin(time * 12);
+  const coreCol = b.exposed > 0 ? GOLD : b.hp < b.maxHp * 0.5 ? '#ffd27a' : PINK;
+  glow(...corePos, k * 2.5 * corePulse, coreCol, 0.95);
+  poly([p(-0.9, 0.45, -1.3), p(0, 0.95, -1.4), p(0.9, 0.45, -1.3), p(0, -0.25, -1.8)], coreCol);
+  poly([p(-0.42, 0.38, -1.45), p(0, 0.65, -1.5), p(0.42, 0.38, -1.45), p(0, 0.05, -1.75)], '#fff8d4');
+  if(b.hit) glow(...p(0, 0.3, -0.6), k * 3.0, WHITE, b.hit * 6.5);
+}
+
+function drawPowerup(pu){
+  const k = scale(pu.z), y = 0.25 + 0.22 * sin(pu.phase);
+  const r = 0.62, a = pu.phase;
+  const p = (dx, dy, dz = 0) => project(pu.x + dx, y + dy, pu.z + dz);
+  const left = p(-cos(a) * r, 0, -sin(a) * r), right = p(cos(a) * r, 0, sin(a) * r);
+  const top = p(0, r * 1.25, 0), bot = p(0, -r * 1.25, 0);
+
+  glow(...p(0, 0, 0), k * 1.6, pu.col, 0.72);
+  poly([top, left, bot, right], pu.col + 'cc');
+  poly([top, left, p(0, 0, 0)], '#ffffffaa');
+  line([top, left, bot, right, top], WHITE, max(1.5, k * 0.06));
+  const lblPos = p(0, 1.1, 0);
+  label(pu.type.toUpperCase(), lblPos[0], lblPos[1], max(11, round(k * 0.42)), pu.col, 'center', 2);
+}
+
+function drawShield(s){
+  const x = s.x;
+  const a = project(x - 2.15, -0.85, 7), b = project(x + 2.15, -0.85, 7), mid = project(x, 1.05, 7);
+  if(s.hp){
+    c.save(); c.globalAlpha = 0.45 + 0.55 * s.hp / s.maxHp;
+    const tint = s.hit ? WHITE : s.hp <= 2 ? GOLD : CYAN;
+    const rim = [a, [a[0] + 23, mid[1] + 6], mid, [b[0] - 23, mid[1] + 6], b];
+    poly(rim, gradient(mid[1], 65, tint + '99', tint + '10'));
+    line(rim, tint, 3);
+    for(let i = -3; i <= 3; i++){
+      line([[mid[0] + i * 15, mid[1] + 7], [mid[0] + i * 19, a[1]]], tint + '55', 1.5);
+    }
+    line([[a[0] + 11, a[1] - 27], [b[0] - 11, a[1] - 27]], tint + '55');
+    glow(...mid, 62, tint, 0.25);
+    c.restore();
+  }
+  poly([[a[0] - 6, a[1]], [a[0] + 3, a[1] - 10], [b[0] - 3, b[1] - 10], [b[0] + 6, b[1]], [b[0] - 4, b[1] + 9], [a[0] + 4, a[1] + 9]], '#354665');
+  rect(a[0], a[1] - 6, b[0] - a[0], 12, '#0b112c');
+  const segW = (b[0] - a[0] - 18) / s.maxHp;
+  for(let i = 0; i < s.maxHp; i++){
+    rect(a[0] + 9 + i * segW, a[1] - 2, max(3, segW - 3), 4, i < s.hp ? (s.hp <= 2 ? GOLD : CYAN) : '#38425b');
+  }
+}
+
+// ===================== HUD & MENUS =====================
+const BRIEFING = [
+  {
+    title: 'CONTROLS',
+    leftTitle: 'KEYBOARD AND MOUSE',
+    rightTitle: 'GAMEPAD',
+    left: [
+      ['Move', 'A / D, or Left / Right'],
+      ['Fire', 'Hold Space'],
+      ['Dash-Reflect', 'Shift, or double-tap a move key'],
+      ['Gravity Well', 'Q, F, or Right-Click'],
+      ['Overdrive', 'E, W, X, or Up at 100%'],
+      ['Choose a ship', '1, 2, 3, or the hangar cards'],
+      ['Pause and audio', 'P or Esc pauses. M mutes.']
+    ],
+    right: [
+      ['Move', 'Left stick or D-pad'],
+      ['Fire', 'A / Cross, or RT'],
+      ['Dash-Reflect', 'B / Circle, or LB'],
+      ['Gravity Well', 'X / Square, or RB'],
+      ['Overdrive', 'Y / Triangle, or LT'],
+      ['Launch or pause', 'Start'],
+      ['This briefing', 'Y, on the hangar or after a run']
+    ]
+  },
+  {
+    title: 'YOUR FIGHTER',
+    leftTitle: 'THREE RIFT FIGHTERS',
+    rightTitle: 'HOW A RUN STARTS',
+    left: [
+      ['Vanguard Mk-IV', 'Balanced twin cannons. Three hull.'],
+      ['Phantom Vortex', 'Faster dash, wider parry, homing Overdrive.'],
+      ['Titan Rail-Cruiser', 'Heavy bolts and a piercing Overdrive. Four hull.'],
+      ['Hangar', 'Pick before launch. That ship is yours for the run.'],
+      ['Aim', 'A reticle marks the ship in your lane.'],
+      ['Hull hits', 'A hit costs one life, breaks your chain, and drops your style rank.']
+    ],
+    right: [
+      ['The rail', 'You strafe on the maglev. Enemies advance down the canyon.'],
+      ['Front line', 'A row that reaches the rail costs one hull, then crashes.'],
+      ['Dash', 'A barrel roll. You are briefly untouchable.'],
+      ['Reflect', 'Enemy shots you dash through turn back on them.'],
+      ['Storm Parry', 'Two or more reflects in one dash reset it once.'],
+      ['Sniper parry', 'A reflected sniper bolt becomes a heavy piercing lance.']
+    ]
+  },
+  {
+    title: 'SYSTEMS',
+    leftTitle: 'DEFENSE AND FIRE',
+    rightTitle: 'HEAT, OVERDRIVE, UPGRADES',
+    left: [
+      ['Canyon shields', 'Three barriers in front of the rail soak enemy shots.'],
+      ['Graze', 'Pass close to a shot without touching it to charge Overdrive.'],
+      ['Gravity Well', 'Pulls in enemy fire, hurts ships inside it, then collapses.'],
+      ['Drones', 'Wingman drones fire with you and can block one hit.'],
+      ['Power cores', 'Triple Plasma, Piercing Rail, a drone, or an Aegis repair.'],
+      ['Style rank', 'D through SSS. Higher rank multiplies your score.']
+    ],
+    right: [
+      ['Overdrive', 'Starts empty. At 100%, E clears shots and powers your guns.'],
+      ['Rift Heat', 'Kills and parries raise it. High Heat means harder fire and more score.'],
+      ['Heat loss', 'A hull hit dumps Heat.'],
+      ['Mod Bay', 'After a boss, and on some later sectors, pick one permanent upgrade.'],
+      ['Module limit', 'Each module can be installed twice. The bay will not offer a third copy.'],
+      ['Between sectors', 'Intact shields regain a little charge. Broken ones stay down until a repair.']
+    ]
+  },
+  {
+    title: 'THREATS',
+    leftTitle: 'ENEMY WING',
+    rightTitle: 'HAZARDS AND BOSSES',
+    left: [
+      ['Scout', 'Pink. Light hull. Clear the front line before it drops.'],
+      ['Interceptor', 'Violet. Breaks formation and dive-bombs.'],
+      ['Vanguard', 'Gold and armored. Fires a spread.'],
+      ['Aegis Weaver', 'Green barrier. Mends nearby ships until you break it.'],
+      ['Prism Sniper', 'Paints a laser, then fires a fast bolt. Dash through it.'],
+      ['Void Leech', 'Homing orb that drains Overdrive. Reflect it.']
+    ],
+    right: [
+      ['Rift Shear', 'A curtain sweeps the canyon. Step out of the lane, or dash through.'],
+      ['Rift Meteors', 'Shoot them, or dash through them to shatter them.'],
+      ['Mystery UFO', 'Crosses the horizon. Destroy it for a power core.'],
+      ['Ascendants', 'Gold-ringed ships. Tougher. They show up as Heat climbs.'],
+      ['Boss armor', 'Every 3rd sector. Wings and petals protect the core until you break them.'],
+      ['Core Exposed', 'Armor down: dump damage. Leave the beam. Use the gap in a wall.']
+    ]
+  }
+];
+
+function drawBriefing(){
+  const page = BRIEFING[briefPage];
+  rect(0, 0, 1600, 900, '#05071cf7');
+  line([[120, 78], [1480, 78]], CYAN + '55', 1.5);
+  label('RIFT SQUADRON', 800, 58, 14, CYAN, 'center', 8);
+  label('PILOT BRIEFING', 800, 124, 44, WHITE, 'center', 6);
+  label(page.title, 800, 162, 16, GOLD, 'center', 5);
+
+  const drawCol = (rows, x, heading) => {
+    label(heading, x, 214, 13, CYAN, 'left', 3);
+    line([[x, 228], [x + 540, 228]], '#2a4068', 2);
+    rows.forEach((row, i) => {
+      const y = 268 + i * 72;
+      label(row[0].toUpperCase(), x, y, 13, GOLD, 'left', 2);
+      label(row[1], x, y + 26, 16, '#e7f1ff', 'left', 0.3, '600');
+    });
+  };
+  drawCol(page.left, 150, page.leftTitle);
+  drawCol(page.right, 880, page.rightTitle);
+
+  const arrow = (x, dir, hot) => {
+    const hov = hot;
+    c.save();
+    c.translate(x, 450);
+    c.fillStyle = hov ? CYAN : '#8fb4de';
+    c.beginPath();
+    c.moveTo(dir * 28, 0);
+    c.lineTo(dir * -18, -26);
+    c.lineTo(dir * -18, 26);
+    c.closePath();
+    c.fill();
+    c.restore();
+  };
+  const leftHot = mouseX >= 70 && mouseX <= 230 && mouseY >= 390 && mouseY <= 510;
+  const rightHot = mouseX >= 1370 && mouseX <= 1530 && mouseY >= 390 && mouseY <= 510;
+  arrow(110, -1, leftHot);
+  arrow(1490, 1, rightHot);
+
+  for(let i = 0; i < BRIEFING.length; i++){
+    const x = 800 + (i - (BRIEFING.length - 1) / 2) * 28;
+    rect(x - 8, 748, i === briefPage ? 22 : 10, 8, i === briefPage ? GOLD : '#31425f');
+  }
+  label('LEFT / RIGHT  TO TURN THE PAGE', 800, 786, 13, '#9eb6d8', 'center', 2);
+
+  const backHot = mouseY >= 800 && mouseY <= 870;
+  const back = briefReturn === 'ready' ? 'ENTER OR ESC  •  BACK TO THE HANGAR' : 'ENTER OR ESC  •  BACK TO RESULTS';
+  rect(430, 808, 740, 48, backHot ? '#16304a' : '#0c1428');
+  strokeRect(430, 808, 740, 48, backHot ? CYAN : '#3a5478', 2);
+  label(back, 800, 840, 16, backHot ? WHITE : CYAN, 'center', 2);
+}
+
+function drawHud(){
+  if(mode === 'briefing'){
+    drawBriefing();
+    return;
+  }
+  const T = SECTORS[currentThemeIdx % SECTORS.length];
+  const ship = getShip();
+
+  // ---- TITLE / HANGAR SCREEN ----
+  if(mode === 'ready'){
+    rect(0, 185, 1600, 560, gradient(185, 560, '#05071e00', '#05071eef', '#05071eed', '#05071e00'));
+    label('RIFT SQUADRON', 800, 260, 22, CYAN, 'center', 13);
+    for(const side of [-1, 1]){
+      line([[800 + side * 212, 251], [800 + side * 320, 251]], CYAN, 2);
+      line([[800 + side * 334, 251], [800 + side * 360, 251]], VIOLET, 2);
+    }
+    c.save(); c.translate(800, 368); c.transform(1.12, 0, -0.16, 1, 0, 0);
+    for(let i = 8; i >= 0; i -= 2){
+      label('NEMESIS', 0, i, 108, i === 8 ? VIOLET : i ? '#221445' : gradient(-95, 100, WHITE, '#ffd0bf', '#ff7aa2', WHITE), 'center', 8);
+    }
+    c.restore();
+
+    label('SELECT YOUR RIFT FIGHTER   [1 / 2 / 3   OR   CLICK]', 800, 444, 15, GOLD, 'center', 5);
+
+    // 3 Interactive Fighter Hangar Cards
+    for(let i = 0; i < 3; i++){
+      const sh = SHIPS[i], sel = i === selectedShipIdx;
+      const x0 = 290 + i * 355, y0 = 472, w = 310, h = 122;
+      const hov = mouseX >= x0 && mouseX <= x0 + w && mouseY >= y0 && mouseY <= y0 + h;
+      rect(x0, y0, w, h, sel ? '#12193de8' : hov ? '#0e1435dd' : '#080c24cc');
+      strokeRect(x0, y0, w, h, sel ? sh.col : hov ? sh.col + 'aa' : '#2a3661', sel ? 3 : hov ? 2 : 1.5);
+      if(sel) glow(x0 + w / 2, y0 + h / 2, 110, sh.col, 0.2);
+      label('[' + (i + 1) + ']  ' + sh.name, x0 + w / 2, y0 + 28, 16, sel ? WHITE : '#9db2d9', 'center', 2);
+      label(sh.role, x0 + w / 2, y0 + 48, 12, sh.col, 'center', 3);
+      label(sh.desc, x0 + w / 2, y0 + 70, 11, '#bfd0ee', 'center', 0.5, '600');
+      const sLabels = ['SPD', 'PRY', 'PWR'];
+      for(let s = 0; s < 3; s++){
+        const sx = x0 + 20 + s * 96, sy = y0 + 96;
+        label(sLabels[s], sx, sy, 10, '#8ba2cc', 'left', 1);
+        rect(sx + 30, sy - 7, 52, 6, '#1a2344');
+        rect(sx + 30, sy - 7, 52 * (sh.stats[s] / 10), 6, sh.col);
+      }
+    }
+
+    label('SHIFT  DASH-REFLECT    •    Q / F  GRAVITY WELL    •    E / W  OVERDRIVE', 800, 620, 15, GREEN, 'center', 3);
+    label('RIFT HEAT RAISES THE PRESSURE   •   VOID LEECHES   •   SHEARS   •   ARMORED BOSSES', 800, 642, 13, CORAL, 'center', 2);
+
+    const pulse = 0.6 + 0.4 * sin(time * 4.5);
+    glow(800, 700, 145, ship.col, 0.16 * pulse);
+    poly([[470, 668], [1130, 668], [1110, 722], [450, 722]], GOLD);
+    label('ENTER OR CLICK TO LAUNCH', 800, 702, 20, '#120b24', 'center', 3);
+    const bX = 500, bY = 746, bW = 600, bH = 46;
+    const bHov = mouseX >= bX && mouseX <= bX + bW && mouseY >= bY && mouseY <= bY + bH;
+    rect(bX, bY, bW, bH, bHov ? '#14284a' : '#0c1430e6');
+    strokeRect(bX, bY, bW, bH, bHov ? CYAN : '#3d5a86', bHov ? 3 : 2);
+    label('H   •   PILOT BRIEFING', 800, bY + 30, 16, bHov ? WHITE : CYAN, 'center', 3);
+    label('HIGH SCORE  ' + String(highScore).padStart(6, '0') + '     •     P PAUSE     •     M AUDIO', 800, 865, 14, '#bdd9ff', 'center', 3);
+    return;
+  }
+
+  // ---- TOP-LEFT EMBLEM, SECTOR & WEAPON ----
+  for(let i = 0; i < 3; i++){
+    const x = 46 + i * 13;
+    poly([[x, 68], [x + 13, 38], [x + 22, 38], [x + 9, 68]], i === 2 ? VIOLET : ship.col);
+  }
+  label('RIFT SQUADRON', 100, 58, 23, WHITE, 'left', 3);
+  label('NEMESIS', 345, 58, 14, PINK, 'left', 4);
+  label(String(wave).padStart(2, '0') + '   /   ' + T.name, 48, 88, 14, T.accent, 'left', 3);
+
+  if(weapon !== 'standard' && mode === 'play'){
+    const wCol = weapon === 'railgun' ? GOLD : CYAN;
+    label(weapon === 'railgun' ? 'PIERCING RAIL' : 'TRIPLE PLASMA', 48, 112, 13, wCol, 'left', 3);
+    rect(48, 118, 175, 5, '#192244');
+    rect(48, 118, 175 * min(1, weaponTimer / weaponMax), 5, wCol);
+  }
+  if(mode === 'play' || mode === 'paused'){
+    const ht = heatTier();
+    label('RIFT HEAT  ' + ht.name, 48, weapon !== 'standard' ? 146 : 124, 12, ht.col, 'left', 2);
+    rect(48, weapon !== 'standard' ? 154 : 132, 168, 7, '#14182e');
+    rect(48, weapon !== 'standard' ? 154 : 132, 168 * (riftHeat / 100), 7, ht.col);
+  }
+
+  // ---- TOP-CENTER SCORE, EQUALIZER, BOSS HP OR COMBO ----
+  poly([[572, 0], [1028, 0], [974, 104], [626, 104]], '#080b24e0');
+  line([[572, 0], [626, 104], [974, 104], [1028, 0]], ship.col + '55', 1.5);
+  label('SCORE', 800, 31, 13, CYAN, 'center', 5);
+  label(String(score).padStart(6, '0'), 800, 72, 40, WHITE, 'center', 5);
+  label('HI  ' + String(highScore).padStart(6, '0'), 800, 95, 13, '#8da4cc', 'center', 3);
+
+  if(mode === 'play' && !muted){
+    for(const side of [-1, 1]){
+      for(let i = 0; i < 6; i++){
+        const h = 4 + (10 + beatPulse * 20) * (0.35 + 0.65 * abs(sin(time * (9 + i * 2.3) + i * 0.9)));
+        const bx = 800 + side * (132 + i * 10);
+        rect(bx - 3, 72 - h, 5, h, i < 2 ? PINK : overdriveTimer > 0 ? GOLD : VIOLET + 'dd');
+      }
+    }
+  }
+
+  if(boss && boss.dying <= 0){
+    const bw = 460, bx = 800 - bw / 2, by = 114;
+    rect(bx - 3, by - 3, bw + 6, 18, '#090d24d8');
+    rect(bx, by, bw, 12, '#2a1230');
+    const ratio = max(0, boss.hp / boss.maxHp);
+    rect(bx, by, bw * ratio, 12, ratio < 0.35 ? GOLD : boss.kind === 'sovereign' ? VIOLET : PINK);
+    label(boss.name, 800, by + 30, 13, boss.kind === 'sovereign' ? VIOLET : PINK, 'center', 5);
+  } else if(combo >= 2 && mode === 'play'){
+    const mult = min(8, 1 + floor(combo / 2));
+    const pulse = 1 + 0.1 * sin(time * 16);
+    label('x' + mult + '  CHAIN  (' + combo + ')', 800, 128, round(18 * pulse), mult >= 5 ? GOLD : CYAN, 'center', 4);
+    rect(725, 136, 150, 4, '#1b2242');
+    rect(725, 136, 150 * max(0, comboTimer / 3.6), 4, mult >= 5 ? GOLD : CYAN);
+  }
+
+  // ---- TOP-RIGHT LIVES, AUDIO & LIVE STYLE RANK METER! ----
+  label('LIVES', 1554, 40, 13, CYAN, 'right', 4);
+  for(let i = 0; i < max(ship.lives, lives); i++){
+    let x = 1537 - i * 38;
+    poly([[x, 50], [x + 14, 76], [x, 69], [x - 14, 76]], i < lives ? ship.col : '#3a405d');
+  }
+  label((muted ? 'AUDIO OFF' : 'SYNTH ON') + ' [M]   •   PAUSE [P]', 1554, 102, 12, '#8da4cc', 'right', 2);
+
+  if(mode === 'play' && stylePoints > 4){
+    const r = STYLE_RANKS[getStyleRankIndex()];
+    const pulse = 1 + 0.08 * sin(time * 14);
+    glow(1510, 170, 55, r.col, 0.25);
+    label(r.grade, 1552, 185, round(54 * pulse), r.col, 'right', 2);
+    label(r.title + '  x' + r.mult.toFixed(1), 1552, 208, 13, WHITE, 'right', 3);
+  }
+
+  // ---- BOTTOM HUD: DASH-REFLECT, OVERDRIVE & GRAVITY SINGULARITY ----
+  if(mode === 'play' || mode === 'paused'){
+    rect(0, 810, 1600, 90, gradient(810, 90, '#03071900', '#030719db', '#030719'));
+    poly([[535, 818], [1065, 818], [1026, 900], [574, 900]], '#070b22eb');
+
+    // Bottom Left: Dash-Reflect
+    const dashReady = player.dashCd <= 0;
+    const dMax = ship.dashCd * mods.dashCdMult;
+    label(dashReady ? 'SHIFT  •  DASH-REFLECT' : 'THRUSTERS CHARGING', 48, 845, 13, dashReady ? GREEN : '#7a8eb5', 'left', 3);
+    rect(48, 855, 210, 8, '#131b38');
+    rect(48, 855, 210 * (dashReady ? 1 : 1 - player.dashCd / dMax), 8, dashReady ? GREEN : '#46618e');
+
+    // Bottom Center: Overdrive
+    const odFull = overdrive >= 100 && overdriveTimer <= 0;
+    const odActive = overdriveTimer > 0;
+    const gw = 360, gx = 800 - gw / 2, gy = 853;
+    const odRatio = odActive ? overdriveTimer / odMaxDuration() : overdrive / 100;
+    const odCol = odActive ? GOLD : odFull ? (sin(time * 18) > 0 ? CYAN : GOLD) : '#3cc8ff';
+    label(
+      odActive ? 'RIFT OVERDRIVE ACTIVE' : odFull ? 'OVERDRIVE READY — PRESS [E] OR [W]' : 'OVERDRIVE  ' + floor(overdrive) + '%',
+      800, 843, odFull || odActive ? 15 : 13, odCol, 'center', 4
+    );
+    rect(gx - 2, gy - 2, gw + 4, 14, '#090e26');
+    rect(gx, gy, gw, 10, '#162040');
+    rect(gx, gy, gw * min(1, max(0, odRatio)), 10, odCol);
+    if(odFull || odActive) glow(800, gy + 5, 65, odCol, 0.35);
+
+    // Bottom Right: Gravity Singularity Well
+    const wellReady = player.wellCd <= 0;
+    const wMax = wellMaxCd();
+    label(wellReady ? '[Q / F]  GRAVITY SINGULARITY' : 'SINGULARITY ' + ceil(player.wellCd) + 's', 1552, 845, 13, wellReady ? VIOLET : '#7a8eb5', 'right', 3);
+    rect(1342, 855, 210, 8, '#131b38');
+    rect(1342, 855, 210 * (wellReady ? 1 : 1 - player.wellCd / wMax), 8, wellReady ? VIOLET : '#4d3a78');
+  }
+
+  // ---- SECTOR / BOSS / OVERDRIVE BANNER ----
+  if(bannerTimer > 0 && mode === 'play'){
+    const a = min(1, bannerTimer * 2.5);
+    c.save(); c.globalAlpha = a;
+    rect(0, 295, 1600, 96, '#05081bc4');
+    line([[0, 295], [1600, 295]], bannerCol, 2.5);
+    line([[0, 391], [1600, 391]], bannerCol, 2.5);
+    label(bannerText, 800, 345, 40, bannerCol, 'center', 6);
+    label(bannerSub, 800, 376, 15, WHITE, 'center', 4);
+    c.restore();
+  }
+
+  // ---- RIFT MOD BAY (UPGRADE DRAFT OVERLAY) ----
+  if(mode === 'upgrade'){
+    rect(0, 0, 1600, 900, '#04061ad8');
+    label('RIFT MOD BAY  //  CHOOSE 1 PERMANENT UPGRADE', 800, 252, 34, GOLD, 'center', 5);
+    label('PRESS  [1]   [2]   [3]   OR CLICK A MODULE TO INSTALL', 800, 292, 16, CYAN, 'center', 4);
+    for(let i = 0; i < modChoices.length; i++){
+      const m = modChoices[i];
+      const x0 = 240 + i * 385, y0 = 335, w = 350, h = 235;
+      const hov = mouseX >= x0 && mouseX <= x0 + w && mouseY >= y0 && mouseY <= y0 + h;
+      rect(x0, y0, w, h, hov ? '#141c4af5' : '#0c1130f0');
+      strokeRect(x0, y0, w, h, m.col, hov ? 4 : 3);
+      glow(x0 + w / 2, y0 + 75, hov ? 125 : 95, m.col, hov ? 0.34 : 0.22);
+      label('MODULE 0' + (i + 1), x0 + w / 2, y0 + 42, 14, m.col, 'center', 4);
+      label(m.name, x0 + w / 2, y0 + 96, 22, WHITE, 'center', 2);
+      line([[x0 + 35, y0 + 118], [x0 + w - 35, y0 + 118]], m.col + '88', 2);
+      label(m.desc, x0 + w / 2, y0 + 158, 14, '#d4e4ff', 'center', 0.5, '600');
+      poly([[x0 + 85, y0 + 186], [x0 + w - 85, y0 + 186], [x0 + w - 95, y0 + 216], [x0 + 75, y0 + 216]], m.col);
+      label('[' + (i + 1) + ']  INSTALL', x0 + w / 2, y0 + 206, 14, '#090b1d', 'center', 3);
+    }
+  }
+
+  // ---- PAUSE OVERLAY ----
+  if(mode === 'paused'){
+    rect(0, 0, 1600, 900, '#03051ab8');
+    label('SYSTEM PAUSED', 800, 420, 58, CYAN, 'center', 8);
+    label('PRESS [P] OR [ENTER] TO RESUME', 800, 480, 18, WHITE, 'center', 4);
+    if(modsTaken.length > 0){
+      label('ACTIVE MODS:  ' + modsTaken.map(m => m.name + (m.n > 1 ? ' x' + m.n : '')).join('  •  '), 800, 540, 14, GOLD, 'center', 2);
+    }
+  }
+
+  // ---- GAME OVER OVERLAY ----
+  if(mode === 'won' || mode === 'lost'){
+    rect(0, 0, 1600, 900, '#03051ad0');
+    const peak = STYLE_RANKS[peakStyleIdx];
+    label(mode === 'won' ? 'CANYON CLEAR' : 'SIGNAL LOST', 800, 340, 74, mode === 'won' ? CYAN : PINK, 'center', 8);
+    label('FINAL SCORE   ' + score, 800, 412, 32, WHITE, 'center', 4);
+    label('PEAK STYLE RANK:  ' + peak.grade + '  //  ' + peak.title, 800, 456, 19, peak.col, 'center', 4);
+    label('SECTOR ' + String(wave).padStart(2, '0') + '   •   KILLS ' + kills + '   •   MAX CHAIN ' + maxCombo + '   •   GRAZES ' + grazes + '   •   REFLECTS ' + parries + '   •   PEAK HEAT ' + floor(peakHeat), 800, 504, 14, GOLD, 'center', 2);
+    label('HIGH SCORE   ' + highScore, 800, 544, 17, CYAN, 'center', 4);
+    const blink = 0.55 + 0.45 * sin(time * 6);
+    c.save(); c.globalAlpha = blink;
+    label('PRESS ENTER OR CLICK TO RELAUNCH', 800, 622, 20, WHITE, 'center', 5);
+    c.restore();
+    const briefHot = mouseX >= 520 && mouseX <= 1080 && mouseY >= 656 && mouseY <= 708;
+    rect(520, 656, 560, 52, briefHot ? '#14284a' : '#0c1430cc');
+    strokeRect(520, 656, 560, 52, briefHot ? CYAN : '#3d5a86', 2);
+    label('H   •   PILOT BRIEFING', 800, 690, 16, briefHot ? WHITE : CYAN, 'center', 3);
+  }
+}
+
+function draw(){
+  c.save();
+  if(shake > 0) c.translate((random() - 0.5) * shake, (random() - 0.5) * shake);
+  if(abs(camRoll) > 0.0002 || abs(camZoom - 1) > 0.0005){
+    c.translate(800, 450);
+    c.scale(camZoom, camZoom);
+    c.rotate(camRoll);
+    c.translate(-800, -450);
+  }
+
+  const T0 = SECTORS[currentThemeIdx % SECTORS.length];
+  rect(-80, -80, 1760, 120, T0.sky[0]);
+  rect(-80, 880, 1760, 120, '#04071b');
+  c.drawImage(valley, -100 - camX * 6, 0);
+
+  drawDynamicEnvironment();
+  if(shear){
+    const sx = shear.x;
+    const warn = shear.warn > 0;
+    const col = warn ? CORAL : GOLD;
+    c.save();
+    c.globalAlpha = warn ? 0.18 + 0.16 * sin(time * 28) : 0.42;
+    face([[sx - 0.85, -1.05, 52], [sx + 0.85, -1.05, 52], [sx + 0.85, -1.05, -2], [sx - 0.85, -1.05, -2]], col);
+    c.restore();
+    beam([sx, 0.4, 48], [sx, 0.4, -1], warn ? CORAL : WHITE, warn ? 2 : 4);
+    if(warn){
+      const tip = project(sx, 1.2, 18);
+      label(shear.dir > 0 ? 'SHEAR >>>' : '<<< SHEAR', tip[0], tip[1], 16, CORAL, 'center', 2);
+    }
+  }
+
+  // Aiming laser sight + rotating lock-on reticle
+  let lockedTarget = null;
+  if(lives > 0){
+    const x = player.x;
+    let bestZ = 999;
+    for(const e of enemies){
+      if(abs(e.x - x) < 1.18 && e.z < bestZ){ bestZ = e.z; lockedTarget = {x: e.x, y: 0.1, z: e.z, col: ENEMY_COLOR[e.type]}; }
+    }
+    if(!lockedTarget && boss && boss.dying <= 0 && abs(boss.x - x) < 5.5){
+      lockedTarget = {x: boss.x, y: 0.4, z: boss.z, col: boss.kind === 'sovereign' ? VIOLET : PINK};
+    }
+    const sightCol = overdriveTimer > 0 ? '#ffbd5588' : lockedTarget ? '#ff386995' : getShip().col + '52';
+    const maxZ = lockedTarget ? lockedTarget.z : 52;
+    for(let z = 2; z < maxZ; z += 1.25){
+      beam([x, 0, z], [x, 0, min(maxZ, z + 0.5)], sightCol, lockedTarget ? 2.2 : 1.6);
+    }
+  }
+
+  if(ufo) drawUfo(ufo);
+  if(boss) drawBoss(boss);
+
+  const sortedEnemies = [...enemies].sort((a, b) => b.z - a.z);
+  for(const e of sortedEnemies) drawShip(e);
+
+  for(const m of meteors) drawMeteor(m);
+  for(const w of wells) drawWell(w);
+
+  if(lockedTarget && mode === 'play'){
+    const lp = project(lockedTarget.x, lockedTarget.y, lockedTarget.z);
+    const r = max(14, scale(lockedTarget.z) * 1.2);
+    c.save();
+    c.translate(lp[0], lp[1]); c.rotate(time * 2.8);
+    c.strokeStyle = overdriveTimer > 0 ? GOLD : lockedTarget.col;
+    c.lineWidth = 2; c.globalAlpha = 0.82;
+    c.strokeRect(-r * 0.65, -r * 0.65, r * 1.3, r * 1.3);
+    c.restore();
+  }
+
+  for(const pu of powerups) drawPowerup(pu);
+  for(const s of shields) drawShield(s);
+
+  for(const r of rings){
+    const pos = project(r.x, r.y, r.z), k = scale(r.z);
+    const a = max(0, r.life / r.maxLife);
+    c.save(); c.globalAlpha = a * 0.85; c.strokeStyle = r.col; c.lineWidth = max(1.5, 4.5 * a);
+    c.beginPath(); c.ellipse(pos[0], pos[1], r.r * k, r.r * k * 0.34, 0, 0, PI * 2); c.stroke();
+    c.restore();
+  }
+
+  // Projectiles
+  for(const b of shots){
+    if(b.kind === 'return' && b.trail && b.trail.length > 1){
+      const tr = b.trail.map(t => project(...t));
+      line(tr, b.color + '77', 10); line(tr, WHITE, 2);
+    }
+    const friendly = b.v > 0;
+    const hue = b.color || (friendly ? CYAN : PINK);
+    const k = scale(b.z), pos = project(b.x, 0, b.z);
+    const heavyBolt = b.kind === 'rail' || b.sniper || b.mine;
+    glow(...pos, k * (heavyBolt ? 1.35 : b.leech ? 1.05 : 0.78), hue, 0.9);
+    const trailLen = heavyBolt ? 0.14 : 0.065;
+    const trail = [project(b.x - b.vx * trailLen, 0, b.z - b.v * trailLen), pos];
+    line(trail, hue, max(2, k * (heavyBolt ? 0.24 : friendly ? 0.14 : 0.23)));
+    line(trail, '#ffffed', max(1, k * (heavyBolt ? 0.1 : 0.07)));
+    if(!friendly){
+      c.fillStyle = b.sniper ? PINK : b.leech ? LEECH : b.mine ? CORAL : '#fff9cd';
+      c.beginPath(); c.arc(pos[0], pos[1], max(3, k * (b.mine ? 0.34 : b.leech ? 0.24 : b.sniper ? 0.17 : 0.13)), 0, PI * 2); c.fill();
+    }
+  }
+
+  // Glowing Wingtip Ribbon Trails
+  if(mode === 'play'){
+    const tCol = overdriveTimer > 0 ? GOLD : getShip().col;
+    for(const tr of wingTrails){
+      if(tr.length > 2){
+        c.save(); c.globalAlpha = 0.38;
+        line(tr.map(pt => project(...pt)), tCol, 3);
+        c.restore();
+      }
+    }
+  }
+
+  for(const g of ghosts){
+    drawShip({x: g.x, z: g.z, roll: g.roll}, true, (g.life / g.maxLife) * 0.55);
+  }
+  for(const d of drones) drawDrone(d);
+
+  if(lives > 0){
+    if(player.safe > 0 && player.dash <= 0) c.globalAlpha = 0.52 + 0.42 * sin(time * 36);
+    drawFins();
+    drawShip(player, true);
+    c.globalAlpha = 1;
+  }
+
+  for(const s of shards){
+    const pos = project(s.x, s.y, s.z), k = scale(s.z) * s.size;
+    c.save(); c.globalAlpha = min(1, s.life * 2);
+    c.translate(pos[0], pos[1]); c.rotate(s.rot);
+    poly([[0, -k], [k * 0.85, k * 0.6], [-k * 0.85, k * 0.5]], s.col);
+    c.restore();
+  }
+  for(const b of bits){
+    c.globalAlpha = min(1, b.life * 3);
+    beam([b.x, b.y, b.z], [b.x - b.vx * 0.055, b.y - b.vy * 0.055, b.z - b.vz * 0.055], b.color, max(1, scale(b.z) * 0.085));
+  }
+  c.globalAlpha = 1;
+
+  for(const pop of popups){
+    const pos = project(pop.x, pop.y, pop.z);
+    c.save(); c.globalAlpha = min(1, (pop.life / pop.maxLife) * 1.6);
+    label(pop.text, pos[0], pos[1], pop.size, pop.col, 'center', 2);
+    c.restore();
+  }
+
+  c.restore();
+
+  if(riftHeat >= 70 && mode === 'play'){
+    c.save();
+    c.globalAlpha = 0.07 + 0.05 * sin(time * 6) + (riftHeat - 70) / 420;
+    rect(0, 0, 1600, 900, PINK);
+    c.restore();
+  }
+  if(overdriveTimer > 0){
+    const pulse = 0.2 + 0.14 * sin(time * 18);
+    c.save(); c.strokeStyle = getShip().col; c.lineWidth = 14; c.globalAlpha = pulse;
+    c.strokeRect(7, 7, 1586, 886);
+    c.restore();
+  }
+  if(chroma > 0.05){
+    c.save(); c.globalCompositeOperation = 'lighter'; c.globalAlpha = chroma * 0.22;
+    rect(0, 0, 1600, 900, '#ff1a5e');
+    c.restore();
+  }
+  if(flash > 0){
+    c.globalAlpha = flash; rect(0, 0, 1600, 900, flashColor); c.globalAlpha = 1;
+  }
+
+  // Subtle retro CRT scanlines
+  c.fillStyle = 'rgba(0,0,0,0.085)';
+  for(let y = 0; y < 900; y += 4) c.fillRect(0, y, 1600, 1);
+
+  drawHud();
+}
+
+let last = performance.now();
+function frame(now){
+  let dt = min(0.055, (now - last) / 1000);
+  last = now;
+  while(dt > 0){
+    const slice = min(dt, 1 / 100);
+    update(slice);
+    dt -= slice;
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+draw();
+requestAnimationFrame(frame);
+</script>
+</html>
